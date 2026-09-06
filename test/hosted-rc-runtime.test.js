@@ -756,3 +756,62 @@ for (const kind of ["installer", "self-update"]) {
     }
   });
 }
+
+for (const outcome of ["blocked", "updated"]) test(`notify-enabled self-update returns ${outcome} report without real notifications`, { skip: process.platform !== "darwin" }, async () => {
+  const f = await qualifiedRuntimeFixture();
+  try {
+    await exec("git", ["update-ref", "refs/remotes/origin/main", f.staged.version], { cwd: f.sourceRoot });
+    if (outcome === "blocked") await exec("git", ["checkout", "-b", 'feature/"quoted"'], { cwd: f.sourceRoot });
+    const notificationFile = path.join(f.root, "notification-command.json");
+    const preload = path.join(f.root, "notification-preload.mjs");
+    const entry = path.join(f.root, "notification-entry.mjs");
+    await writeFile(preload, `
+      import cp from 'node:child_process';
+      import fs from 'node:fs';
+      import os from 'node:os';
+      import {syncBuiltinESMExports} from 'node:module';
+      os.homedir = () => ${JSON.stringify(path.join(f.root, "home"))};
+      const original = cp.execFile, originalSync = cp.execFileSync;
+      cp.execFileSync = function(command,...args) {
+        if (String(command).endsWith('/launchctl') || String(command).endsWith('/osascript')) throw new Error('Unexpected service command');
+        return originalSync.call(this,command,...args);
+      };
+      cp.execFile = function(command,args,options,callback) {
+        if (String(command).endsWith('/launchctl')) throw new Error('Unexpected service command');
+        if (command === '/usr/bin/osascript') {
+          fs.writeFileSync(${JSON.stringify(notificationFile)}, JSON.stringify({command,args}));
+          queueMicrotask(() => callback(null,'',''));
+          return {};
+        }
+        return original.call(this,command,args,options,callback);
+      };
+      cp.execFile[Symbol.for('nodejs.util.promisify.custom')] = (command,args,options) => new Promise((resolve,reject) => {
+        cp.execFile(command,args,options,(error,stdout,stderr) => error ? reject(error) : resolve({stdout,stderr}));
+      });
+      syncBuiltinESMExports();
+    `);
+    await writeFile(entry, `import {runSelfUpdate} from ${JSON.stringify(path.join(process.cwd(), "src/self-update.js"))};
+      console.log(JSON.stringify(await runSelfUpdate(${JSON.stringify({ ...f.input, repoPath: f.sourceRoot, runtimeRoot: f.runtimeRoot, fetch: false, record: false, notify: true, restartAgents: false })})));`);
+    const report = JSON.parse((await exec(process.execPath, ["--import", preload, entry], { maxBuffer: 65536 })).stdout);
+    assert.equal(report.status, outcome === "updated" ? "updated" : "blocked_wrong_branch");
+    assert.deepEqual(report.notification, { status: "sent", channel: "macos" });
+    const notification = JSON.parse(await readFile(notificationFile, "utf8"));
+    assert.equal(notification.command, "/usr/bin/osascript");
+    assert.equal(notification.args[0], "-e");
+    assert.equal(notification.args.length, 2);
+    assert.match(notification.args[1], /^display notification ".*" with title "StudioOps (?:updated|self-update skipped)"$/);
+    if (outcome === "blocked") {
+      assert.ok(notification.args[1].includes('feature/\\"quoted\\"'), "branch quotes must stay inside the AppleScript string");
+      assert.equal(await readlink(path.join(f.runtimeRoot, "current")), f.old.releasePath);
+      assert.equal(Object.keys((await readState()).meta.runtimeActivationOperations || {}).length, 0);
+    } else {
+      assert.equal(report.updated, true);
+      assert.equal(report.currentCommit, f.staged.version);
+      assert.equal(await readlink(path.join(f.runtimeRoot, "current")), f.staged.releasePath);
+      const operation = Object.values((await readState()).meta.runtimeActivationOperations)[0];
+      assert.equal(operation.status, "completed");
+      assert.ok(operation.closedAt);
+      assert.equal((await readState()).meta.selfUpdateLease, undefined);
+    }
+  } finally { await f.cleanup(); }
+});

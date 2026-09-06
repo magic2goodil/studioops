@@ -552,6 +552,14 @@ function selfUpdateRuntime(plan, input) {
   return { runtimeRoot, releasePath: path.join(runtimeRoot, "releases", sourceSha || "missing"), sourceRoot: plan.repoPath };
 }
 
+function appleScriptString(value) {
+  return `"${String(value || "")
+    .replaceAll("\\", "\\\\")
+    .replaceAll("\"", "\\\"")
+    .replaceAll("\n", " ")
+    .slice(0, 240)}"`;
+}
+
 async function sendSelfUpdateNotification(report, input = {}) {
   if (!booleanOption(input.notify, false)) return { status: "skipped", reason: "disabled" };
   if (process.platform !== "darwin") return { status: "skipped", reason: "not_macos" };
