@@ -86,7 +86,9 @@ async function verificationFixture(input = {}) {
   await writeFile(npmBin, "#!/bin/sh\nexit 0\n");
   await chmod(npmBin, 0o755);
   const staged = await deployRuntime({ sourceRoot, runtimeRoot, npmBin, activate: false });
-  await activateRuntime(staged, { prune: false });
+  // Seed an existing installation for these read-only identity tests. Activation
+  // success is exercised with real signed hosted authority in hosted-rc-runtime.
+  await symlink(staged.releasePath, path.join(runtimeRoot, "current"), "dir");
   return { root, sourceRoot, runtimeRoot, staged };
 }
 

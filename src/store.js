@@ -48,6 +48,8 @@ import {
   mutateCandidateQaDecisionState,
   mutateDatabaseState,
   mutateHostedRcAggregate,
+  mutateRuntimeActivationState,
+  readRuntimeActivationOperation,
   readHostedRcAggregate,
   mutateQaRevocationIntentState,
   mutateQaRevocationSettlementState,
@@ -6453,4 +6455,149 @@ export async function getCurrentReleaseQualification(projectId, candidateId, opt
   else if (JSON.stringify(saved.reviewState) !== JSON.stringify(hostedRcReviewState(reviews))) reason = "review_changed";
   else if (Date.parse(q.expiresAt) <= (options.nowMs ?? Date.now())) reason = "evidence_stale";
   return { qualification: reason === "qualified" ? q : null, historicalDigest: saved.digest, reason, version, queryCount };
+}
+
+function runtimeActivationError(code) { const error = new Error(`Hosted runtime activation blocked: ${code}`); error.code = code; throw error; }
+function assertRuntimeIdle(coordinates) {
+  if (coordinates.activeRuns.length) runtimeActivationError("active_workers");
+  for (const field of ["promotionAttemptClaims", "qaIntegrationAttemptClaims"]) {
+    if (Object.values(coordinates.meta[field] || {}).some((c) => c?.status === "active" && Date.parse(c.expiresAt) > Date.now())) {
+      runtimeActivationError("active_workflow_claim");
+    }
+  }
+}
+function runtimeLease(coordinates, input, operation) {
+  if (input.action !== "finish") assertRuntimeIdle(coordinates);
+  const current = coordinates.meta.selfUpdateLease;
+  const active = current && Date.parse(current.expiresAt) > Date.now();
+  const expectedId = operation?.leaseId || input.leaseId;
+  if (active) {
+    if (current.id !== expectedId || String(current.ownerPid) !== String(process.pid)) runtimeActivationError("maintenance_lease_mismatch");
+    return current;
+  }
+  if (input.action === "commit" || input.action === "finish") runtimeActivationError("maintenance_lease_expired");
+  const now = Date.now();
+  const lease = { id: `runtime_${randomUUID()}`, ownerPid: String(process.pid), startedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 10 * 60 * 1000).toISOString(), reason: "qualified runtime cutover" };
+  coordinates.meta.selfUpdateLease = lease;
+  if (operation) operation.ownsLease = true;
+  return lease;
+}
+function assertRuntimeAdmission(coordinates, admission, target) {
+  if (typeof admission?.assertCurrent !== "function") runtimeActivationError("authority_required");
+  const q = admission.assertCurrent(coordinates);
+  const saved = coordinates.record?.qualifications.at(-1)?.qualification;
+  if (!saved || saved.evidenceDigest !== q.evidenceDigest || saved.inputsDigest !== q.inputsDigest
+    || saved.ownerPacketDigest !== q.ownerPacketDigest || saved.decisionDigest !== q.decisionDigest
+    || saved.revocationGeneration !== q.revocationGeneration) runtimeActivationError("qualification_missing");
+  if (q.binding.projectId !== target.projectId || q.binding.repository !== target.repository
+    || q.binding.sourceSha !== target.sourceSha || q.binding.integrationSha !== target.sourceSha
+    || q.binding.artifactDigest !== target.artifactDigest || q.binding.provenanceDigest !== target.provenanceDigest) runtimeActivationError("artifact_mismatch");
+  return q;
+}
+
+/** Executable runtime adapter port; authority is never accepted from request JSON. */
+export async function prepareRuntimeActivationRecord(input, admission, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const qualification = assertRuntimeAdmission(coordinates, admission, input.target);
+    const operations = coordinates.meta.runtimeActivationOperations ||= {};
+    if (Object.values(operations).some((op) => op.target.runtimeRoot === input.target.runtimeRoot
+      && ["prepared", "activated"].includes(op.status))) runtimeActivationError("recovery_required");
+    if (Object.keys(operations).length >= 128) runtimeActivationError("history_limit");
+    const lease = runtimeLease(coordinates, input);
+    const targetDatabase = input.targetDatabase || DATABASE_FILE;
+    if (targetDatabase !== DATABASE_FILE) {
+      const databases = (input.maintenanceRoots || []).map((root) => path.join(path.resolve(root), "data", "mission-control.sqlite3"));
+      if (!input.leaseId || lease.id !== input.leaseId || !databases.includes(DATABASE_FILE) || !databases.includes(targetDatabase)) {
+        runtimeActivationError("authority_root_changed");
+      }
+    }
+    const operation = { schemaVersion: "studioops.runtime-activation.v1", id: input.id, projectId: input.projectId,
+      candidateId: input.candidateId, target: structuredClone(input.target), releasePath: input.releasePath,
+      previous: structuredClone(input.previous), qualification, contractDigest: admission.contractDigest,
+      maintenanceRoots: structuredClone(input.maintenanceRoots || []),
+      authorityDatabase: DATABASE_FILE,
+      targetDatabase,
+      status: "prepared", leaseId: lease.id, initialLeaseId: lease.id, ownsLease: lease.id !== input.leaseId, preparedAt: new Date().toISOString() };
+    operation.bindingDigest = createHash("sha256").update(JSON.stringify(operation)).digest("hex");
+    filesystem.prepare(structuredClone(operation), () => assertRuntimeAdmission(coordinates, admission, operation.target));
+    operations[operation.id] = operation;
+    return { value: structuredClone(operation) };
+  });
+}
+
+export async function getRuntimeActivationOperation(id) { return readRuntimeActivationOperation(id); }
+
+/** Only a qualified, recorded exact operation can reach the synchronous rename.
+ * Runtime supplies a fixed filesystem adapter, never a submitted shell callback.
+ */
+export async function commitRuntimeActivationRecord(input, admission, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation || operation.status !== "prepared") runtimeActivationError("recovery_required");
+    runtimeLease(coordinates, { action: "commit" }, operation);
+    const qualification = assertRuntimeAdmission(coordinates, admission, operation.target);
+    if (operation.contractDigest !== admission.contractDigest || operation.qualification.inputsDigest !== qualification.inputsDigest
+      || operation.qualification.evidenceDigest !== qualification.evidenceDigest) runtimeActivationError("qualification_changed");
+    operation.activationQualification = qualification;
+    operation.activationObservation = admission.authority.hostedObservation();
+    const undo = filesystem.activate(structuredClone(operation), () => {
+      runtimeLease(coordinates, { action: "commit" }, operation);
+      assertRuntimeAdmission(coordinates, admission, operation.target);
+    });
+    operation.status = "activated";
+    operation.activatedAt = new Date().toISOString();
+    return { value: structuredClone(operation), undo };
+  });
+}
+
+export async function recoverRuntimeActivationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation || !["prepared", "activated", "recovered", "completed", "rolled_back"].includes(operation.status)) runtimeActivationError("recovery_not_permitted");
+    filesystem.assertRecoverable(structuredClone(operation));
+    const lease = runtimeLease(coordinates, { action: "recover" }, operation);
+    if (operation.leaseId !== lease.id) {
+      operation.previousLeaseId = operation.leaseId;
+      operation.recoveryLease = structuredClone(lease);
+    }
+    operation.leaseId = lease.id;
+    filesystem.recover(structuredClone(operation));
+    operation.status = "recovered";
+    operation.recoveredAt = new Date().toISOString();
+    // The caller resumes the previous workers before completing the operation.
+    return { value: structuredClone(operation) };
+  });
+}
+
+export async function confirmRuntimeActivationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation || !["activated", "recovered"].includes(operation.status)) runtimeActivationError("recovery_not_permitted");
+    runtimeLease(coordinates, { action: "commit" }, operation);
+    filesystem.confirm(structuredClone(operation));
+    return { value: structuredClone(operation) };
+  });
+}
+
+export async function finishRuntimeActivationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation || !["activated", "recovered"].includes(operation.status)) runtimeActivationError("recovery_not_permitted");
+    runtimeLease(coordinates, { action: "finish" }, operation);
+    filesystem.finish(structuredClone(operation));
+    operation.status = operation.status === "activated" ? "completed" : "rolled_back";
+    operation.finishedAt = new Date().toISOString();
+    return { value: structuredClone(operation) };
+  });
+}
+
+export async function settleRuntimeActivationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation || !["completed", "rolled_back"].includes(operation.status)) runtimeActivationError("recovery_not_permitted");
+    filesystem.settle(structuredClone(operation));
+    if (operation.ownsLease && coordinates.meta.selfUpdateLease?.id === operation.leaseId) delete coordinates.meta.selfUpdateLease;
+    return { value: structuredClone(operation) };
+  });
 }

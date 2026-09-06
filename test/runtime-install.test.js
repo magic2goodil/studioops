@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import {
   activateRuntime,
   deployRuntime,
@@ -22,7 +23,7 @@ async function git(cwd, args) {
   await execFileAsync("git", args, { cwd });
 }
 
-async function runtimeFixture(input = {}) {
+export async function runtimeFixture(input = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "studioops-provenance-"));
   const sourceRoot = path.join(root, "source");
   const runtimeRoot = path.join(root, "runtime");
@@ -36,6 +37,7 @@ async function runtimeFixture(input = {}) {
   ]);
   const fixtureWrites = [
     writeFile(path.join(sourceRoot, "src", "server.js"), "export {};\n"),
+    writeFile(path.join(sourceRoot, "src", "config.js"), "export {};\n"),
     writeFile(path.join(sourceRoot, "package.json"), `${JSON.stringify({
       name: input.packageName || "studioops",
       version: "1.2.3",
@@ -73,7 +75,8 @@ async function runtimeFixture(input = {}) {
   return { root, sourceRoot, runtimeRoot, npmBin };
 }
 
-test("staged runtime activation can restore the previous immutable release", async () => {
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+test("direct activation and caller-selected recovery fail closed without qualification", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "studioops-runtime-"));
   const oldRelease = path.join(root, "releases", "old");
   const newRelease = path.join(root, "releases", "new");
@@ -86,9 +89,8 @@ test("staged runtime activation can restore the previous immutable release", asy
       releasePath: newRelease,
       previousCurrentTarget: oldRelease,
     };
-    await activateRuntime(runtime, { prune: false });
-    assert.equal(await readlink(path.join(root, "current")), newRelease);
-    await restoreRuntimeCurrent(runtime);
+    await assert.rejects(activateRuntime(runtime, { prune: false, force: true }), /Hosted runtime activation blocked/);
+    await assert.rejects(restoreRuntimeCurrent(runtime), /recovery_not_permitted/);
     assert.equal(await readlink(path.join(root, "current")), oldRelease);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -303,3 +305,5 @@ test("same-commit releases with modified payload content are rejected before act
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
+
+}

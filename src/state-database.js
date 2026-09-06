@@ -3595,6 +3595,9 @@ function hostedRcStorageError(code) {
   const error = new Error(code); error.code = code; return error;
 }
 function assertHostedRcProtectedState(state, snapshot) {
+  if (JSON.stringify(state.meta?.runtimeActivationOperations || {}) !== JSON.stringify(JSON.parse(snapshot.meta || "{}").runtimeActivationOperations || {})) {
+    throw hostedRcStorageError("authority_required");
+  }
   for (const table of ["projects", "candidates"]) {
     for (const item of state[table] || []) {
       const prior = snapshot.tables[table].get(item.id);
@@ -3686,5 +3689,50 @@ export async function readHostedRcAggregate(projectId, candidateId = "", include
     const currentReviews = includeReviews ? hostedRcCurrentReviews(db, candidate, projectId) : [];
     return { project, candidate, reviews, tasks, currentReviews, queryCount: (candidateId ? 2 : 1) + (reviewIds.length ? 1 : 0)
       + (includeReviews && candidate?.manifest?.sources?.length ? 2 : 0) };
+  });
+}
+
+/** Workflow-state internal port: no network or asynchronous work inside this fence.
+ * The preparation is committed before any filesystem mutation. If COMMIT fails
+ * after an effect, undo runs before releasing the fence; a process crash leaves
+ * the durable preparation available for exact-operation reconciliation.
+ */
+export async function mutateRuntimeActivationState(input, mutator) {
+  return withStateDatabaseConnection((db) => {
+    db.exec("BEGIN IMMEDIATE");
+    let undo;
+    try {
+      const row = db.prepare("SELECT payload FROM state_meta WHERE singleton_id = 1").get();
+      const meta = parsePayload(row?.payload, {});
+      const project = parsePayload(db.prepare("SELECT payload FROM projects WHERE id = ?").get(input.projectId)?.payload, null);
+      const candidate = parsePayload(db.prepare("SELECT payload FROM candidates WHERE id = ? AND project_id = ?")
+        .get(input.candidateId, input.projectId)?.payload, null);
+      const ids = [...new Set((candidate?.manifest?.sources || []).flatMap((s) => (s.reviews || []).map((r) => r.id)))];
+      if (ids.length > 128) throw hostedRcStorageError("history_limit");
+      const reviews = ids.length ? db.prepare(`SELECT payload FROM reviews WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`)
+        .all(...ids).map((r) => parsePayload(r.payload, null)) : [];
+      const tasks = hostedRcSourceTasks(db, candidate, input.projectId);
+      const currentReviews = hostedRcCurrentReviews(db, candidate, input.projectId);
+      const activeRuns = db.prepare("SELECT id FROM runs WHERE status = 'running' LIMIT 1").all();
+      const result = mutator({ meta, project, candidate, reviews, tasks, currentReviews, record: candidate?.hostedRc, activeRuns });
+      if (!result || typeof result.then === "function") throw hostedRcStorageError("authority_required");
+      undo = result.undo;
+      db.prepare("UPDATE state_meta SET payload = ?, version = version + 1 WHERE singleton_id = 1").run(JSON.stringify(meta));
+      db.exec("COMMIT");
+      return result.value;
+    } catch (error) {
+      let recoveryError;
+      try { undo?.(); } catch (failure) { recoveryError = failure; }
+      db.exec("ROLLBACK");
+      if (recoveryError) throw new AggregateError([error, recoveryError], "Runtime cutover persistence and recovery failed; maintenance remains active.");
+      throw error;
+    }
+  }, { operationName: "runtime_activation.fenced_cutover" });
+}
+
+export async function readRuntimeActivationOperation(id) {
+  return withStateDatabaseRead((db) => {
+    const meta = parsePayload(db.prepare("SELECT payload FROM state_meta WHERE singleton_id = 1").get()?.payload, {});
+    return meta.runtimeActivationOperations?.[id] || null;
   });
 }

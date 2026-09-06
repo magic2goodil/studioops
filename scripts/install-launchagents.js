@@ -1,16 +1,14 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
-import { access, chmod, copyFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
-  activateRuntime,
   defaultRuntimeRoot,
   deployRuntime,
   planSourceRemoteMigration,
   pruneRuntimeReleases,
-  restoreRuntimeCurrent,
   sourceCheckoutSafetyError,
   verifyStudioOpsIdentity,
 } from "../src/runtime-install.js";
@@ -26,8 +24,10 @@ import {
   defaultStudioOpsWorkingRoot,
   expandLocalPath,
   studioOpsHome,
+  missionControlDataDir,
 } from "../src/runtime-paths.js";
 import { launchAgentPath } from "../src/launch-agent-environment.js";
+import { runQualifiedRuntimeCutover } from "../src/runtime-activation.js";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(process.cwd());
@@ -422,6 +422,9 @@ async function install() {
   ensureMac();
   const nodePath = await resolveNodePath();
   await access(nodePath);
+  if (await realpath(nodePath) !== await realpath(process.execPath)) {
+    throw new Error("Run the installer with the exact Node.js binary selected for workers; hosted runtime identity must match.");
+  }
   await mkdir(launchAgentDir, { recursive: true });
   const templateList = await templates();
   const previousWorkingRoot = await installedWorkingRoot();
@@ -432,15 +435,19 @@ async function install() {
     : previousWorkingRoot || (repoHasState ? repoRoot : "");
   const maintenanceId = `local_root_install_${process.pid}_${Date.now()}`;
   const maintenanceRoots = [...new Set([migrationRoot, workingRoot].filter(Boolean).map((item) => path.resolve(item)))];
+  if (migrationRoot && path.resolve(migrationRoot) !== workingRoot && await pathExists(workingRoot)) {
+    throw new Error("Refusing to merge migration state into an existing StudioOps working root.");
+  }
+  if (path.resolve(missionControlDataDir()) !== path.join(path.resolve(migrationRoot || workingRoot), "data")) {
+    throw new Error("Select the active qualification database with STUDIOOPS_ROOT (and its config root) before installation; source and authority roots differ.");
+  }
   const installed = [];
   let previousPlists = null;
-  let agentsStopped = false;
   let maintenanceReleased = false;
   let migrationResult = null;
   let migrationAttempted = false;
   let migrationTargetExisted = false;
   let stagedRuntime = null;
-  let runtimeActivated = false;
 
   const releaseMaintenance = async () => {
     if (maintenanceReleased) return;
@@ -450,19 +457,29 @@ async function install() {
     maintenanceReleased = true;
   };
 
+  let canonicalSourceRoot = "";
+  const previousLabels = () => templateList
+    .filter((template) => previousPlists?.get(targetPathForLabel(template.label)) !== null)
+    .map((template) => template.label);
   try {
     for (const root of maintenanceRoots) {
       await acquireStudioOpsMaintenanceLease(root, { id: maintenanceId });
     }
-    const canonicalSourceRoot = await ensureSourceCheckout();
     stagedRuntime = await deployRuntime({ sourceRoot: repoRoot, runtimeRoot, activate: false });
-    previousPlists = await snapshotLaunchAgentFiles(templateList);
-    agentsStopped = true;
-    for (const template of templateList) {
-      await launchctl(["bootout", `gui/${uid}`, targetPathForLabel(template.label)], { ignoreErrors: true });
-    }
-    await assertLabelsUnloaded(templateList.map((template) => template.label));
-
+    await runQualifiedRuntimeCutover(stagedRuntime, {
+      leaseId: maintenanceId, maintenanceRoots, maintenanceTargetRoot: workingRoot,
+    }, {
+      prepare: async () => {
+        canonicalSourceRoot = await ensureSourceCheckout();
+        previousPlists = await snapshotLaunchAgentFiles(templateList);
+      },
+      stop: async () => {
+        for (const template of templateList) {
+          await launchctl(["bootout", `gui/${uid}`, targetPathForLabel(template.label)], { ignoreErrors: true });
+        }
+        await assertLabelsUnloaded(templateList.map((template) => template.label));
+      },
+      stage: async () => {
     const legacyHome = path.resolve(expandLocalPath(
       process.env.STUDIOOPS_LEGACY_HOME || path.join(os.homedir(), ".mission-control"),
     ));
@@ -495,60 +512,38 @@ async function install() {
       await writeFile(target, rendered, "utf8");
       await setPlistEnvironment(target, nodePath);
     }
-    await activateRuntime(stagedRuntime, { prune: false });
-    runtimeActivated = true;
-    for (const template of templateList) {
-      const target = targetPathForLabel(template.label);
-      await launchctl(["bootstrap", `gui/${uid}`, target]);
-      await launchctl(["enable", `gui/${uid}/${template.label}`], { ignoreErrors: true });
-      installed.push(template.label);
-    }
-    await assertLabelsLoaded(templateList.map((template) => template.label));
+      },
+      start: async () => {
+        for (const template of templateList) {
+          await launchctl(["bootstrap", `gui/${uid}`, targetPathForLabel(template.label)]);
+          await launchctl(["enable", `gui/${uid}/${template.label}`], { ignoreErrors: true });
+          installed.push(template.label);
+        }
+      },
+      verify: () => assertLabelsLoaded(templateList.map((template) => template.label)),
+      restore: async () => {
+        if ((migrationResult?.status === "migrated" || (migrationAttempted && !migrationTargetExisted))
+          && await pathExists(workingRoot)) {
+          const quarantinePath = `${workingRoot}.failed-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+          await rename(workingRoot, quarantinePath);
+          console.error(`Quarantined failed StudioOps migration at ${quarantinePath}.`);
+        }
+        await restoreLaunchAgentFiles(previousPlists);
+      },
+      resume: async () => {
+        for (const label of previousLabels()) {
+          await launchctl(["bootstrap", `gui/${uid}`, targetPathForLabel(label)]);
+          await launchctl(["enable", `gui/${uid}/${label}`], { ignoreErrors: true });
+        }
+      },
+      verifyPrevious: () => assertLabelsLoaded(previousLabels()),
+    });
     await releaseMaintenance();
     await pruneRuntimeReleases(stagedRuntime).catch((pruneError) => {
       console.error(`StudioOps runtime cleanup deferred: ${pruneError.message}`);
     });
   } catch (error) {
-    let rollbackError = null;
-    try {
-      if (agentsStopped && previousPlists) {
-        for (const template of templateList) {
-          await launchctl(["bootout", `gui/${uid}`, targetPathForLabel(template.label)], { ignoreErrors: true });
-        }
-        await assertLabelsUnloaded(templateList.map((template) => template.label));
-        if (runtimeActivated && stagedRuntime) {
-          await restoreRuntimeCurrent(stagedRuntime);
-          runtimeActivated = false;
-        }
-        await restoreLaunchAgentFiles(previousPlists);
-        const previousLabels = templateList
-          .filter((template) => previousPlists.get(targetPathForLabel(template.label)) !== null)
-          .map((template) => template.label);
-        for (const label of previousLabels) {
-          const target = targetPathForLabel(label);
-          await launchctl(["bootstrap", `gui/${uid}`, target]);
-          await launchctl(["enable", `gui/${uid}/${label}`], { ignoreErrors: true });
-        }
-        await assertLabelsLoaded(previousLabels);
-      }
-      await releaseMaintenance();
-      if (
-        (migrationResult?.status === "migrated" || (migrationAttempted && !migrationTargetExisted))
-        && await pathExists(workingRoot)
-      ) {
-        const quarantinePath = `${workingRoot}.failed-${new Date().toISOString().replace(/[:.]/g, "-")}`;
-        await rename(workingRoot, quarantinePath);
-        console.error(`Quarantined failed StudioOps migration at ${quarantinePath}.`);
-      }
-    } catch (rollbackFailure) {
-      rollbackError = rollbackFailure;
-    }
-    if (rollbackError) {
-      throw new AggregateError(
-        [error, rollbackError],
-        `StudioOps installation failed and rollback could not be verified. Maintenance remains active: ${error.message}; rollback: ${rollbackError.message}`,
-      );
-    }
+    if (!error.recoveryFailed) await releaseMaintenance();
     throw error;
   }
 

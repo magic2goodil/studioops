@@ -56,6 +56,8 @@ async function optionsFrom(args) {
   const defaults = selfUpdateDefaults(config);
   return {
     repoPath: args.repo || args["repo-path"] || defaults.repoPath || process.cwd(),
+    projectId: args.project || defaults.projectId,
+    candidateId: args.candidate || defaults.candidateId,
     remote: args.remote || defaults.remote,
     branch: args.branch || defaults.branch || defaults.defaultBranch,
     staleRunMs: numberFrom(args["stale-run-ms"] || defaults.staleRunMs, undefined),
@@ -65,6 +67,7 @@ async function optionsFrom(args) {
     notify: args["no-notify"] ? false : booleanDefault(args.notify || defaults.notify, false),
     recordNoop: booleanDefault(args["record-noop"] || defaults.recordNoop, false),
     dryRun: Boolean(args.plan || args["dry-run"] || args.dryRun),
+    fetch: args.plan || args["dry-run"] || args.dryRun ? false : undefined,
     checkPids: args["check-pids"] ? true : booleanDefault(defaults.checkPids, false),
     intervalSeconds: numberFrom(args.interval || args["interval-seconds"] || defaults.intervalSeconds, DEFAULT_INTERVAL_SECONDS),
   };

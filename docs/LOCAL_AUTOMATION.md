@@ -23,7 +23,7 @@ npm run setup
 npm run install-agents
 ```
 
-The installer publishes a stable runtime under `~/.codex/studioops/runtime`, creates a clean `main` checkout under `~/.codex/studioops/source` for self-updates, and stores persistent config, SQLite state, and logs under `~/.codex/studioops/control-plane`. Run, QA, and promotion workspaces also live under `~/.codex/studioops`. This keeps operational writes out of `Documents`, Desktop, iCloud Drive, and other synchronized folders. Re-running the installer atomically updates the runtime and restarts all workers. The installer prefers an available supported even-numbered Node.js LTS runtime; `STUDIOOPS_NODE_PATH` and the legacy `MISSION_CONTROL_NODE_PATH` remain explicit overrides.
+The installer publishes a stable runtime under `~/.codex/studioops/runtime`, creates a clean `main` checkout under `~/.codex/studioops/source` for self-updates, and stores persistent config, SQLite state, and logs under `~/.codex/studioops/control-plane`. Run, QA, and promotion workspaces also live under `~/.codex/studioops`. This keeps operational writes out of `Documents`, Desktop, iCloud Drive, and other synchronized folders. Re-running the installer requires current hosted qualification before it stops workers or migrates state, and rechecks it immediately before the runtime swap. The installer selects a supported Node.js runtime; invoke the installer with that exact executable so its measured runtime matches the worker runtime. `STUDIOOPS_NODE_PATH` and the legacy `MISSION_CONTROL_NODE_PATH` remain explicit selectors, never qualification overrides.
 
 Existing installations from the project rename are migrated from the retired `codex-mission-control` source remote to `studioops` only when the checkout is clean, on `main`, and fast-forwardable. The installer refuses dirty, divergent, detached, or unrelated source checkouts instead of rewriting them.
 
@@ -296,7 +296,7 @@ Do not relocate an active database by copying its live SQLite files. The install
 - `~/.codex/studioops/control-plane/data/backups/pre-local-root-migration-*.sqlite3`, mode `0600`
 - `~/.codex/studioops/control-plane/data/mission-control.sqlite3`, mode `0600`
 
-It also copies configuration and attachments under `~/.codex/studioops/control-plane`, migrates GitHub App credentials to `~/.codex/studioops/credentials/github-apps`, applies owner-only directory permissions, and then installs the new agent definitions. If migration or installation fails, the previous LaunchAgent files are restored and restarted. The destination working root must not exist; the installer will not merge into it or overwrite an existing database.
+It also copies configuration and attachments under `~/.codex/studioops/control-plane`, migrates GitHub App credentials to `~/.codex/studioops/credentials/github-apps`, applies owner-only directory permissions, and then installs the new agent definitions. If migration or installation fails, the previous LaunchAgent files are restored and restarted. The destination working root must not exist; the installer will not merge into it or overwrite an existing database. Select the active source authority with `STUDIOOPS_ROOT` and `STUDIOOPS_CONFIG_ROOT` before a migration. The private hosted trust file is preserved, and a durable runtime journal retires the old database root after a successful move.
 
 If an unused destination root already exists, first verify no LaunchAgent or process references it, inspect its contents, and rename it to a timestamped sibling backup such as `control-plane.pre-migration-YYYYMMDD-HHMMSS`. Do not delete it during the cutover. Run the installer only after `~/.codex/studioops/control-plane` is absent, and retain the renamed copy until post-migration verification is complete.
 
@@ -589,7 +589,7 @@ npm run self-update -- --plan
 npm run self-update
 ```
 
-The self-updater compares both the configured source branch (`main` by default) and the active immutable runtime provenance. It can therefore republish and restart a stale runtime even when the source checkout was already fast-forwarded by a person or another process. Source divergence and runtime drift are reported separately.
+The self-updater compares both the configured source branch (`main` by default) and the active immutable runtime provenance. It can repair a stale runtime from an already staged, exactly qualified artifact even when the source checkout was already fast-forwarded by a person or another process. Source divergence and runtime drift are reported separately.
 
 It refuses to update or republish the runtime when:
 
@@ -598,10 +598,11 @@ It refuses to update or republish the runtime when:
 - the checkout is on another branch
 - builder or reviewer Codex runs are actively running
 - an unexpired QA-integration or promotion claim is active
+- the exact staged release lacks current authenticated hosted qualification, independent reviews, owner decision, backup or rollback readiness
 
 An absent runtime, a runtime commit that differs from the verified source commit, or invalid runtime provenance is actionable drift. Runtime publication still uses the immutable release staging and atomic `current` symlink swap, so a repair does not execute files directly from the writable source checkout.
 
-Running builder/reviewer runs are ignored only when they are stale, such as a missing runner process when PID checks are enabled or a `startedAt` timestamp older than the configured stale-run window. QA-integration and promotion claims use their durable expiry time: active unexpired claims defer self-update, while terminal, expired, or malformed claims do not. The planner exposes only claim kind, repository-local resource IDs, project ID, fence, timestamps, and expiry; claim IDs and authority digests remain private. After a successful update, the updater restarts these LaunchAgents:
+The planner reports stale builder/reviewer rows separately. The final activation fence requires no running rows; reconcile stale run records before cutover. QA-integration and promotion claims use their durable expiry time: active unexpired claims defer self-update, while terminal, expired, or malformed claims do not. The planner exposes only claim kind, repository-local resource IDs, project ID, fence, timestamps, and expiry; claim IDs and authority digests remain private. After a successful update, the updater restarts these LaunchAgents:
 
 - `com.codex.mission-control.web`
 - `com.codex.mission-control.steward`
@@ -616,6 +617,18 @@ Running builder/reviewer runs are ignored only when they are stale, such as a mi
 During an applied update, StudioOps records a short-lived self-update lease in local state. Claim admission and worker execution check that maintenance boundary, while self-update atomically rechecks active runs and workflow claims before acquiring it. Queued builder/reviewer work and new QA or promotion attempts therefore wait until the fast-forward and LaunchAgent restart window is over instead of being started and interrupted.
 
 Use `studioops.config.md` `defaults.selfUpdate` or CLI flags such as `--branch`, `--remote`, `--stale-run-ms`, `--task`, `--notify`, and `--no-restart` to tune local behavior. `--task` records a StudioOps comment on that task; all material non-dry-run outcomes are recorded as StudioOps events.
+
+### Hosted qualification and recovery
+
+Set `hostedRuntimeRelease.projectId` and `hostedRuntimeRelease.candidateId` in the persistent `studioops.config.md`, or pass `--project` and `--candidate` to self-update. These are selectors only. The owner-only `hosted-qa-trust.json` in the configured control-plane config root supplies machine trust and the signed deployment contract. Caller JSON, an old receipt, local checks, standing authorization, `--force`, and `--no-restart` cannot replace that authority.
+
+`deployRuntime({ activate: false })` packages an immutable release without changing the active runtime. Host and qualify those exact bytes before activation. The runtime measurement includes installed dependencies, file modes, contained npm links, provenance, the actual Node executable, platform/architecture and configuration schema. Self-update consumes this staged artifact; it does not rebuild a different artifact while cutting over. CLI `--plan` reports bounded hosted blockers without fetching or deploying.
+
+Preparation verifies the actual prior runtime against the independently signed rollback contract and records the exact candidate, receipt, target, lease and predecessor. Activation re-observes hosted identity outside the SQLite write fence, then rechecks current persisted policy, reviews, owner decision, revocation, lease, active claims and artifact bytes at the synchronous rename. A failed or stale check preserves the old runtime. Installer failure restores protected state before resuming prior workers.
+
+The final SQLite fence rereads the current source tasks and all bounded same-source/SHA/cycle reviews, including replacement, revoked and skipped rows. Current workflow routing and signed v2 applicability must still agree; the pre-observation snapshot and manifest review IDs alone cannot authorize activation.
+
+Recovery accepts only the recorded immediately prior verified target for that unfinished operation. `restoreRuntimeCurrent` no longer accepts an arbitrary `previousCurrentTarget`; crash reconciliation uses the durable operation ID through `recoverRuntimeActivation`, followed by `completeRuntimeRecovery` after prior workers are verified. A private journal and create-only consumed/authority-root checkpoints outside both SQLite copies prevent stale database or journal replay from reviving authority. A completed operation grants no rollback authority. Missing initial distribution authority fails closed with `bootstrap_qualification_missing`; this installation path has no bootstrap or local-test exemption.
 
 ## Uninstall
 

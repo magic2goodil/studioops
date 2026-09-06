@@ -1234,6 +1234,8 @@ Automation:
     };
     const report = await runSelfUpdate({
       repoPath: args.repo || args["repo-path"] || defaults.repoPath || process.cwd(),
+      projectId: args.project || defaults.projectId,
+      candidateId: args.candidate || defaults.candidateId,
       remote: args.remote || defaults.remote,
       branch: args.branch || defaults.branch || defaults.defaultBranch,
       staleRunMs: args["stale-run-ms"] || defaults.staleRunMs,
@@ -1243,6 +1245,7 @@ Automation:
       notify: args["no-notify"] ? false : booleanOption(args.notify || defaults.notify, false),
       recordNoop: booleanOption(args["record-noop"] || defaults.recordNoop, false),
       dryRun: Boolean(args.plan || args["dry-run"] || args.dryRun),
+      fetch: args.plan || args["dry-run"] || args.dryRun ? false : undefined,
       checkPids: args["check-pids"] ? true : booleanOption(defaults.checkPids, false),
     });
     if (args.json) console.log(JSON.stringify(report, null, 2));
