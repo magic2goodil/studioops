@@ -2595,6 +2595,9 @@ export async function readDatabaseStateReadOnly() {
 }
 
 export function maintenanceWriteBlocker(state, input = {}) {
+  const unfinished = Object.values(state?.meta?.runtimeActivationOperations || {}).find((op) =>
+    op.orchestration && !op.closedAt);
+  if (unfinished) return { id: unfinished.leaseId, expiresAt: "exact-operation recovery", operationId: unfinished.id };
   const lease = state?.meta?.selfUpdateLease;
   if (!lease || typeof lease !== "object") return null;
   const nowMs = Number.isFinite(Number(input.nowMs)) ? Number(input.nowMs) : Date.now();

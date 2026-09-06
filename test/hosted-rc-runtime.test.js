@@ -17,7 +17,7 @@ import { prepareRuntimeActivation, finishRuntimeActivation, completeRuntimeRecov
 
 const exec = promisify(execFile);
 
-async function qualifiedRuntimeFixture({ skipped = false } = {}) {
+async function qualifiedRuntimeFixture({ skipped = false, installer = false } = {}) {
   // This factory is provided by C's sealed composition. All admissions use its
   // actual TLS observer and signed machine trust, never an approval callback.
   const { createHostedAdapterFixture } = await import("./hosted-rc-adapters.test.js");
@@ -27,6 +27,15 @@ async function qualifiedRuntimeFixture({ skipped = false } = {}) {
   const fixture = await runtimeFixture();
   let hosted;
   try {
+  if (installer) {
+    await mkdir(path.join(fixture.sourceRoot, "deploy", "local"), { recursive: true });
+    for (const label of ["com.codex.mission-control.web", "com.codex.mission-control.runner"]) {
+      await writeFile(path.join(fixture.sourceRoot, "deploy", "local", `${label}.plist.example`),
+        `<plist><dict><key>Label</key><string>${label}</string><key>WorkingDirectory</key><string>__MISSION_CONTROL_REPO__</string><key>ProgramArguments</key><array><string>__NODE_PATH__</string><string>__MISSION_CONTROL_RUNTIME__/src/server.js</string></array></dict></plist>`);
+    }
+    await exec("git", ["add", "deploy/local"], { cwd: fixture.sourceRoot });
+    await exec("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture", "commit", "-m", "installer templates"], { cwd: fixture.sourceRoot });
+  }
   const old = await deployRuntime({ ...fixture, activate: false });
   await symlink(old.releasePath, path.join(fixture.runtimeRoot, "current"));
   await writeFile(path.join(fixture.sourceRoot, "src", "server.js"), "export const candidate = 2;\n");
@@ -360,7 +369,7 @@ for (const scenario of ["success", "qualification-race", "worker-failure", "mirr
   const f = await qualifiedRuntimeFixture();
   const sourceRoot = path.dirname(path.dirname(DATABASE_FILE));
   const targetRoot = path.join(f.root, "migrated-state");
-  const { runQualifiedRuntimeCutover } = await import("../src/runtime-activation.js");
+  const { runQualifiedRuntimeCutover, captureRuntimeOrchestration } = await import("../src/runtime-activation.js");
   const { acquireStudioOpsMaintenanceLease, releaseStudioOpsMaintenanceLease, migrateLocalStudioOpsState } = await import("../src/local-state-migration.js");
   const { rename, stat } = await import("node:fs/promises");
   const order = [];
@@ -368,7 +377,8 @@ for (const scenario of ["success", "qualification-race", "worker-failure", "mirr
   let migration;
   let sourceFault;
   try {
-    const work = () => runQualifiedRuntimeCutover(f.staged, { ...f.input, leaseId: lease.id,
+    const orchestration = captureRuntimeOrchestration({ kind: "installer", labels: [], targetRoot });
+    const work = () => runQualifiedRuntimeCutover(f.staged, { ...f.input, orchestration, leaseId: lease.id,
       maintenanceRoots: [sourceRoot, targetRoot], maintenanceTargetRoot: targetRoot }, {
       prepare: async () => { order.push("prepare"); },
       stop: async () => { order.push("stop"); },
@@ -407,8 +417,8 @@ for (const scenario of ["success", "qualification-race", "worker-failure", "mirr
       await assert.rejects(prepareRuntimeActivation({ ...f.staged }, f.input));
     } else {
       await assert.rejects(work());
-      assert.ok(order.indexOf("restore-state") < order.indexOf("resume-prior"));
-      assert.equal(order.at(-1), "verify-prior");
+      await stat(`${targetRoot}.failed-runtime-${Object.keys((await readState()).meta.runtimeActivationOperations)[0]}`);
+      assert.equal((await readState()).meta.selfUpdateLease, undefined);
       if (["qualification-race", "mirror-commit-failure", "source-commit-failure"].includes(scenario)) assert.equal(order.includes("start"), false);
       assert.equal(await readlink(path.join(f.runtimeRoot, "current")), f.old.releasePath);
     }
@@ -513,3 +523,236 @@ for (const blocker of ["worker", "claim"]) test(`final ${blocker} conflict prese
     assert.equal((await readState()).meta.selfUpdateLease, undefined);
   } finally { db.prepare("DELETE FROM runs WHERE id='runtime_fixture_run'").run(); db.close(); await f.cleanup(); }
 });
+
+// Process-only service I/O adapter. The child executes the real installer,
+// self-update and recovery modules against signed authority and real SQLite.
+const serviceProcessPreload = String.raw`
+import cp from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { DatabaseSync } from "node:sqlite";
+const fixture = JSON.parse(fs.readFileSync(process.env.RUNTIME_SERVICE_FIXTURE, "utf8"));
+os.homedir = () => fixture.home;
+const point = process.env.RUNTIME_DEATH_POINT;
+const save = value => fs.writeFileSync(fixture.stateFile, JSON.stringify(value));
+let bootstraps = 0;
+function service(args) {
+  const state = JSON.parse(fs.readFileSync(fixture.stateFile, "utf8"));
+  const label = String(args.at(-1)).split("/").at(-1).replace(/\.plist$/, "");
+  if (args[0] === "print-disabled") return Object.entries(state).map(([key,v]) => '"' + key + '" => ' + v.disabled).join("\n");
+  if (args[0] === "print") {
+    if (!state[label]?.loaded || process.env.RUNTIME_RECOVERY_VERIFY_FAILURE && bootstraps > 0) throw Object.assign(new Error("not loaded"), {status: 3, code: 3});
+    return "loaded " + label;
+  }
+  if (!state[label]) throw new Error("Unrecorded fixture service " + label);
+  if (args[0] === "bootout") state[label].loaded = false;
+  if (args[0] === "bootstrap") {
+    if (!fs.existsSync(args.at(-1))) throw new Error("missing fixture plist");
+    state[label].loaded = true; bootstraps += 1;
+  }
+  if (args[0] === "disable") state[label].disabled = true;
+  if (args[0] === "enable") state[label].disabled = false;
+  save(state);
+  if (point === "partial-bootstrap" && bootstraps === 1) process.exit(77);
+  return "";
+}
+const originalSync = cp.execFileSync, originalAsync = cp.execFile;
+cp.execFileSync = function(command,args,options) {
+  if (path.basename(command) === "launchctl") return service(args);
+  return originalSync.call(this,command,args,options);
+};
+cp.execFile = function(command,args,options,callback) {
+  if (path.basename(command) === "launchctl" || command === "/usr/bin/plutil") {
+    try {
+      const stdout = command === "/usr/bin/plutil" ? (args[1] === "WorkingDirectory" ? fixture.authorityRoot : "") : service(args);
+      queueMicrotask(() => callback(null,stdout,""));
+    } catch (error) { queueMicrotask(() => callback(error,"","")); }
+    return {};
+  }
+  // The production fetch command executes against an immutable local fixture
+  // remote. Repository identity/provenance still sees its canonical origin.
+  if (command === "git" && args[0] === "fetch") args = ["-c","remote.origin.url=" + fixture.remote,...args];
+  return originalAsync.call(this,command,args,options,callback);
+};
+cp.execFile[Symbol.for("nodejs.util.promisify.custom")] = (command,args,options) => new Promise((resolve,reject) => {
+  cp.execFile(command,args,options,(error,stdout,stderr) => error ? reject(error) : resolve({stdout,stderr}));
+});
+const rename = fs.renameSync, link = fs.linkSync;
+fs.renameSync = function(from,to) {
+  const result = rename.call(this,from,to);
+  if (point === "runtime-rename" && String(to) === path.join(fixture.runtimeRoot,"current")) process.exit(77);
+  if (String(to).includes(".activation-journal") && String(to).endsWith(".json")) {
+    const journal = JSON.parse(fs.readFileSync(to,"utf8"));
+    const phases = {"worker-stop":"stopped","migration":"migrated","plist-replacement":"replacing_plists","verification":"verified"};
+    if (phases[point] && journal.orchestrationPhase === phases[point]) process.exit(77);
+    if (point === "terminal-journal" && journal.phase === "completed") process.exit(77);
+  }
+  return result;
+};
+fs.linkSync = function(from,to) {
+  const result = link.call(this,from,to);
+  if (point === "consumed-journal" && String(to).endsWith(".consumed.json")) process.exit(77);
+  return result;
+};
+const execute = DatabaseSync.prototype.exec;
+DatabaseSync.prototype.exec = function(sql) {
+  const result = execute.call(this,sql);
+  if (sql === "COMMIT" && ["settlement-commit","target-settlement-commit","target-close-commit","source-close-commit"].includes(point)) {
+    const dbFile = this.prepare("PRAGMA database_list").all().find(row => row.name === "main")?.file;
+    const expected = ["settlement-commit","source-close-commit"].includes(point) ? fixture.authorityRoot : fixture.targetRoot;
+    if (dbFile === path.join(expected,"data","mission-control.sqlite3")) {
+      const row = this.prepare("SELECT payload FROM state_meta WHERE singleton_id=1").get();
+      const operation = Object.values(JSON.parse(row.payload).runtimeActivationOperations || {})[0];
+      if (["target-close-commit","source-close-commit"].includes(point) ? operation?.closedAt : operation?.settledAt && !operation.closedAt) process.exit(77);
+    }
+  }
+  if (sql === "COMMIT" && process.env.RUNTIME_RECOVERY_DEATH_POINT) {
+    const dbFile = this.prepare("PRAGMA database_list").all().find(row => row.name === "main")?.file;
+    const target = process.env.RUNTIME_RECOVERY_DEATH_POINT === "source-lease-commit" ? fixture.authorityRoot : fixture.targetRoot;
+    if (dbFile === path.join(target,"data","mission-control.sqlite3")) {
+      const row = this.prepare("SELECT payload FROM state_meta WHERE singleton_id=1").get();
+      const meta = JSON.parse(row.payload);
+      if (String(meta.selfUpdateLease?.ownerPid) === String(process.pid)
+        && Object.values(meta.runtimeActivationOperations || {}).some(op => op.status === "completed")) process.exit(77);
+    }
+  }
+  if (sql === "COMMIT" && ["source-commit","target-commit"].includes(point)) {
+    const dbFile = this.prepare("PRAGMA database_list").all().find(row => row.name === "main")?.file;
+    const expected = path.join(point === "source-commit" ? fixture.authorityRoot : fixture.targetRoot,"data","mission-control.sqlite3");
+    if (dbFile === expected) {
+      const row = this.prepare("SELECT payload FROM state_meta WHERE singleton_id=1").get();
+      if (Object.values(JSON.parse(row.payload).runtimeActivationOperations || {}).some(op => op.status === "activated")) process.exit(77);
+    }
+  }
+  return result;
+};
+syncBuiltinESMExports();
+`;
+
+for (const kind of ["installer", "self-update"]) {
+  const points = ["worker-stop", "runtime-rename", "partial-bootstrap", "verification", "source-commit", "terminal-journal", "consumed-journal", "settlement-commit", "source-close-commit",
+    ...(kind === "installer" ? ["migration", "plist-replacement", "target-commit", "target-settlement-commit", "target-close-commit"] : [])];
+  for (const point of points) test(`orchestration process death: real ${kind} at ${point} recovers in a fresh process`, async () => {
+    const f = await qualifiedRuntimeFixture({ installer: true });
+    const authorityRoot = path.dirname(path.dirname(DATABASE_FILE));
+    const targetRoot = path.join(f.root,"migrated-service-root");
+    const home = path.join(f.root,"service-home"), labels = ["com.codex.mission-control.web","com.codex.mission-control.runner"];
+    const plistDir = path.join(home,"Library","LaunchAgents");
+    const stateFile = path.join(f.root,"service-state.json"), preload = path.join(f.root,"service-preload.mjs");
+    const configFile = path.join(missionControlConfigRoot(),"studioops.config.md");
+    const priorConfig = await readFile(configFile).catch(() => null);
+    const repo = process.cwd();
+    try {
+      await mkdir(plistDir,{recursive:true,mode:0o700});
+      const priorPlists = Object.fromEntries(labels.map(label => [label,'<plist><dict><key>Label</key><string>'+label+'</string><key>WorkingDirectory</key><string>'+authorityRoot+'</string></dict></plist>']));
+      for (const label of labels) await writeFile(path.join(plistDir,label+'.plist'),priorPlists[label],{mode:0o640});
+      await writeFile(stateFile,JSON.stringify(Object.fromEntries(labels.map(label=>[label,{loaded:true,disabled:false}]))));
+      await writeFile(preload,serviceProcessPreload);
+      const remote = path.join(f.root,"source-remote.git");
+      await exec("git",["clone","--bare",f.sourceRoot,remote]);
+      await exec("git",["update-ref","refs/remotes/origin/main",f.staged.version],{cwd:f.sourceRoot});
+      await writeFile(configFile,'```json studioops-config\n'+JSON.stringify({hostedRuntimeRelease:f.input})+'\n```\n',{mode:0o600});
+      if (kind === "self-update") await exec("git",["reset","--keep",f.old.version],{cwd:f.sourceRoot});
+      const fixtureFile = path.join(f.root,"service-fixture.json");
+      await writeFile(fixtureFile,JSON.stringify({home,stateFile,authorityRoot,targetRoot,runtimeRoot:f.runtimeRoot,remote}));
+      const env = {...process.env,RUNTIME_SERVICE_FIXTURE:fixtureFile,RUNTIME_DEATH_POINT:point,
+        STUDIOOPS_ROOT:authorityRoot,STUDIOOPS_DATA_DIR:path.dirname(DATABASE_FILE),STUDIOOPS_CONFIG_ROOT:missionControlConfigRoot(),
+        STUDIOOPS_HOME:path.join(f.root,"studio-home"),STUDIOOPS_WORKING_ROOT:targetRoot,STUDIOOPS_MIGRATE_FROM:authorityRoot,
+        STUDIOOPS_NODE_PATH:process.execPath,STUDIOOPS_RUNTIME_ROOT:f.runtimeRoot,STUDIOOPS_SOURCE_ROOT:f.sourceRoot,STUDIOOPS_LEGACY_HOME:path.join(f.root,"no-legacy")};
+      let args = ["--import",preload,path.join(repo,"scripts/install-launchagents.js"),"install"];
+      if (kind === "self-update") {
+        const entry = path.join(f.root,"self-update-entry.mjs");
+        await writeFile(entry,`import {runSelfUpdate} from ${JSON.stringify(path.join(repo,'src/self-update.js'))};\nconst report=await runSelfUpdate(${JSON.stringify({...f.input,repoPath:f.sourceRoot,runtimeRoot:f.runtimeRoot,fetch:false,record:false,notify:false,restartAgentLabels:labels})}); if(report.status!=="updated") throw new Error(JSON.stringify(report));`);
+        args = ["--import",preload,entry];
+      }
+      await assert.rejects(exec(process.execPath,args,{cwd:f.sourceRoot,env,maxBuffer:65536}), error => {
+        assert.equal(error.code,77,String(error.stderr || error.message).slice(-3000)); return true;
+      });
+      const interruptedMeta = structuredClone((await readState()).meta);
+      const operation = Object.values(interruptedMeta.runtimeActivationOperations)[0];
+      assert.ok(operation?.orchestration);
+      if (point === "source-close-commit") assert.ok(operation.closedAt);
+      else assert.equal(operation.closedAt,undefined);
+      const { maintenanceWriteBlocker } = await import("../src/state-database.js");
+      const { activeSelfUpdateLease } = await import("../src/self-update-lease.js");
+      if (point !== "source-close-commit") {
+      assert.ok(activeSelfUpdateLease(await readState(),{nowMs:Date.now()+24*60*60*1000}),"prior runtimes must also see maintenance as unexpired");
+      assert.ok(maintenanceWriteBlocker(await readState(),{nowMs:Date.now()+24*60*60*1000}),"lease expiry must not clear unresolved orchestration");
+      await assert.rejects(mutateState(state=>{state.meta.unrelatedWrite=true;}),{code:"STUDIOOPS_MAINTENANCE"});
+      }
+      const recoveryEnv = {...env};delete recoveryEnv.RUNTIME_DEATH_POINT;
+      // A direct import under a copied target DB must not gain source authority.
+      if (kind === "installer" && !["worker-stop"].includes(point)) {
+        const copiedDb = path.join(targetRoot,"data","mission-control.sqlite3");
+        if (await readFile(copiedDb).catch(()=>null)) {
+          await assert.rejects(exec(process.execPath,["--import",preload,path.join(repo,"src/runtime-activation.js"),"--recover-current",operation.id],{
+            env:{...recoveryEnv,STUDIOOPS_ROOT:targetRoot,STUDIOOPS_DATA_DIR:path.join(targetRoot,"data")},maxBuffer:65536}));
+        }
+      }
+      const recoverArgs=["--import",preload,path.join(repo,"src/mission-control-cli.js"),"runtime-recover",operation.id];
+      if (point === "worker-stop") {
+        const planned = JSON.parse((await exec(process.execPath,["--import",preload,path.join(repo,"src/mission-control-cli.js"),"self-update","--plan","--json","--repo",f.sourceRoot],{env:recoveryEnv,maxBuffer:65536})).stdout);
+        assert.equal(planned.status,"blocked_runtime_recovery");
+        assert.equal(planned.runtimeRecovery.operationId,operation.id);
+        await assert.rejects(exec(process.execPath,recoverArgs,{env:{...recoveryEnv,RUNTIME_RECOVERY_VERIFY_FAILURE:"1"},maxBuffer:65536}));
+        const uncertain = (await readState()).meta;
+        assert.equal(uncertain.runtimeActivationOperations[operation.id].settledAt,undefined);
+        assert.ok(uncertain.selfUpdateLease);
+        assert.ok(maintenanceWriteBlocker({meta:uncertain},{nowMs:Date.now()+24*60*60*1000}));
+      }
+      if (kind === "installer" && point !== "worker-stop") {
+        recoveryEnv.STUDIOOPS_ROOT=targetRoot; recoveryEnv.STUDIOOPS_DATA_DIR=path.join(targetRoot,"data");
+        recoveryEnv.STUDIOOPS_CONFIG_ROOT=targetRoot;
+      }
+      if (point === "consumed-journal") {
+        for (const recoveryPoint of kind === "installer" ? ["source-lease-commit","target-lease-commit"] : ["source-lease-commit"]) {
+          const priorLease = (await readState()).meta.selfUpdateLease.id;
+          await assert.rejects(exec(process.execPath,recoverArgs,{env:{...recoveryEnv,RUNTIME_RECOVERY_DEATH_POINT:recoveryPoint},maxBuffer:65536}));
+          const pending = (await readState()).meta;
+          assert.notEqual(pending.selfUpdateLease.id,priorLease);
+          assert.equal(pending.runtimeActivationOperations[operation.id].settledAt,undefined);
+          if (recoveryPoint === "target-lease-commit") {
+            const copied = new DatabaseSync(path.join(targetRoot,"data","mission-control.sqlite3"),{readOnly:true});
+            try { assert.equal(JSON.parse(copied.prepare("SELECT payload FROM state_meta WHERE singleton_id=1").get().payload).selfUpdateLease.id,pending.selfUpdateLease.id); }
+            finally { copied.close(); }
+          }
+        }
+      }
+      const recovered=JSON.parse((await exec(process.execPath,recoverArgs,{env:recoveryEnv,maxBuffer:65536})).stdout);
+      const completed=["terminal-journal","consumed-journal","settlement-commit","target-close-commit","source-close-commit"].includes(point);
+      assert.equal(recovered.status,completed ? "completed" : "rolled_back");
+      assert.equal(await readlink(path.join(f.runtimeRoot,"current")),completed ? f.staged.releasePath : f.old.releasePath);
+      assert.ok(Object.values(JSON.parse(await readFile(stateFile,"utf8"))).every(service=>service.loaded));
+      if (!completed) for (const label of labels) assert.equal(await readFile(path.join(plistDir,label+'.plist'),"utf8"),priorPlists[label]);
+      if (kind === "self-update") assert.equal((await exec("git",["rev-parse","HEAD"],{cwd:f.sourceRoot})).stdout.trim(),completed ? f.staged.version : f.old.version);
+      if (kind === "installer" && !completed && point !== "worker-stop") await readFile(path.join(`${targetRoot}.failed-runtime-${operation.id}`,"data","mission-control.sqlite3"));
+      const settled=(await readState()).meta;
+      assert.ok(settled.runtimeActivationOperations[operation.id].settledAt);
+      assert.ok(settled.runtimeActivationOperations[operation.id].closedAt);
+      assert.equal(settled.selfUpdateLease,undefined);
+      const serviceBeforeReplay=await readFile(stateFile);
+      await assert.rejects(exec(process.execPath,recoverArgs,{env:recoveryEnv,maxBuffer:65536}));
+      assert.deepEqual(await readFile(stateFile),serviceBeforeReplay);
+      const sealFile = path.join(f.runtimeRoot,".activation-journal",`${operation.id}.closed.json`);
+      const closureSeal = await readFile(sealFile);
+      if (["worker-stop","settlement-commit","source-close-commit"].includes(point)) {
+        const db = new DatabaseSync(DATABASE_FILE);
+        try {
+          db.prepare("UPDATE state_meta SET payload=?,version=version+1 WHERE singleton_id=1").run(JSON.stringify(interruptedMeta));
+          const before = db.prepare("SELECT payload,version FROM state_meta WHERE singleton_id=1").get();
+          await assert.rejects(exec(process.execPath,recoverArgs,{env:recoveryEnv,maxBuffer:65536}));
+          assert.deepEqual(db.prepare("SELECT payload,version FROM state_meta WHERE singleton_id=1").get(),before,"stale copy recovery must not commit even a replacement lease");
+        } finally { db.close(); }
+        assert.deepEqual(await readFile(stateFile),serviceBeforeReplay);
+        assert.deepEqual(await readFile(sealFile),closureSeal);
+        assert.equal(await readlink(path.join(f.runtimeRoot,"current")),completed ? f.staged.releasePath : f.old.releasePath);
+      }
+
+    } finally {
+      if (priorConfig) await writeFile(configFile,priorConfig);else await rm(configFile,{force:true});
+      await f.cleanup();
+    }
+  });
+}

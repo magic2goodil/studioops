@@ -37,6 +37,7 @@ import { formatQaIntegrationReport, planQaIntegrations, runQaIntegration } from 
 import { resolveQaIntegrationOptions } from "./qa-integration-options.js";
 import { formatPromotionReport, planPromotions, runPromotion } from "./promotion.js";
 import { formatSelfUpdateReport, runSelfUpdate } from "./self-update.js";
+import { reconcileRuntimeOperation } from "./runtime-activation.js";
 import { branchWebUrl, integrationBranchName } from "./integration-policy.js";
 import {
   canonicalCreditPolicyConfig,
@@ -459,6 +460,7 @@ Commands:
                                 Fail the exact immutable candidate and return its tasks for changes
   promote                       Create a release-candidate PR from an owner-approved candidate
   notifier                      Send local owner/failure notifications
+  runtime-recover <operation-id> Reconcile the recorded runtime and service operation
   self-update                   Fast-forward StudioOps main and restart workers
   backup [--output PATH]        Create a transactionally consistent SQLite backup
   runs                          List dispatch runs
@@ -1226,6 +1228,10 @@ Automation:
     return;
   }
 
+  if (command === "runtime-recover") {
+    if (args._.length !== 2 || Object.keys(args).some((key) => key !== "_")) throw new Error("Usage: studioops runtime-recover <operation-id>");
+    console.log(JSON.stringify(await reconcileRuntimeOperation(args._[1]))); return;
+  }
   if (command === "self-update") {
     const config = await loadConfig();
     const defaults = {

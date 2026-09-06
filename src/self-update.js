@@ -7,8 +7,8 @@ import {
   DEFAULT_SELF_UPDATE_LEASE_MS,
 } from "./self-update-lease.js";
 import { mutateState, readState } from "./store.js";
-import { activateRuntime, defaultRuntimeRoot, restoreRuntimeCurrent, verifyStudioOpsIdentity } from "./runtime-install.js";
-import { planRuntimeActivation, prepareRuntimeActivation, finishRuntimeActivation } from "./runtime-activation.js";
+import { defaultRuntimeRoot, verifyStudioOpsIdentity } from "./runtime-install.js";
+import { planRuntimeActivation, captureRuntimeOrchestration, runQualifiedRuntimeCutover, stopRuntimeServices, startRuntimeServices, verifyRuntimeServices } from "./runtime-activation.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -518,6 +518,9 @@ export async function planSelfUpdate(input = {}) {
     Object.assign(safetyPlan, { canUpdate: false, status: "blocked_self_update_in_progress", selfUpdateLease: activeLease,
       reason: `Another StudioOps self-update is already in progress until ${activeLease.expiresAt}.` });
   }
+  const unfinished = Object.values(state.meta?.runtimeActivationOperations || {}).find((op) => op.orchestration && !op.closedAt);
+  if (unfinished) Object.assign(safetyPlan, { canUpdate: false, status: "blocked_runtime_recovery",
+    runtimeRecovery: { operationId: unfinished.id }, reason: `Runtime recovery is required: studioops runtime-recover ${unfinished.id}` });
   const restartAgentLabels = normalizeList(input.restartAgentLabels || input.agents, DEFAULT_RESTART_AGENT_LABELS);
   let hostedQualification;
   if (safetyPlan.canUpdate) {
@@ -547,46 +550,6 @@ function selfUpdateRuntime(plan, input) {
     || process.env.MISSION_CONTROL_RUNTIME_ROOT || defaultRuntimeRoot());
   const sourceSha = plan.sourceUpdateAvailable ? plan.remoteCommit : plan.localCommit;
   return { runtimeRoot, releasePath: path.join(runtimeRoot, "releases", sourceSha || "missing"), sourceRoot: plan.repoPath };
-}
-
-async function restartLaunchAgents(labels, input = {}) {
-  if (!labels.length) return [];
-  if (input.restartAgents === false) {
-    return labels.map((label) => ({ label, status: "skipped", reason: "restart_disabled" }));
-  }
-  if (process.platform !== "darwin") {
-    return labels.map((label) => ({ label, status: "skipped", reason: "not_macos" }));
-  }
-
-  const uid = String(process.getuid?.() || "");
-  const results = [];
-  for (const label of labels) {
-    try {
-      const result = await execFileAsync("launchctl", ["kickstart", "-k", `gui/${uid}/${label}`], {
-        timeout: input.restartTimeoutMs || 15_000,
-      });
-      results.push({
-        label,
-        status: "restarted",
-        output: truncate(`${result.stdout || ""}${result.stderr || ""}`, 500),
-      });
-    } catch (error) {
-      results.push({
-        label,
-        status: "failed",
-        reason: truncate(`${error.stdout || ""}${error.stderr || error.message}`, 500),
-      });
-    }
-  }
-  return results;
-}
-
-function appleScriptString(value) {
-  return `"${String(value || "")
-    .replaceAll("\\", "\\\\")
-    .replaceAll("\"", "\\\"")
-    .replaceAll("\n", " ")
-    .slice(0, 240)}"`;
 }
 
 async function sendSelfUpdateNotification(report, input = {}) {
@@ -738,8 +701,6 @@ export async function runSelfUpdate(input = {}) {
     return blockedReport;
   }
 
-  let preparedRuntime = null;
-  let sourceAdvanced = false;
   let preserveLease = false;
   try {
     const finalPlan = {
@@ -758,17 +719,23 @@ export async function runSelfUpdate(input = {}) {
     }
 
     const stagedRuntime = selfUpdateRuntime(finalPlan, input);
-    await prepareRuntimeActivation(stagedRuntime, { ...input, leaseId: leaseResult.selfUpdateLease.id });
-    preparedRuntime = stagedRuntime;
-    if (finalPlan.sourceUpdateAvailable) {
-      // Merge the exact qualified SHA, never a remote ref that can move after planning.
-      await git(["merge", "--ff-only", finalPlan.remoteCommit], { cwd: finalPlan.repoPath, timeout: input.mergeTimeoutMs || 300_000 });
-      sourceAdvanced = true;
-    }
-    const currentCommit = await git(["rev-parse", `refs/heads/${finalPlan.branch}`], { cwd: finalPlan.repoPath });
-    if (currentCommit !== (finalPlan.sourceUpdateAvailable ? finalPlan.remoteCommit : finalPlan.localCommit)) {
-      throw new Error("Source changed after exact hosted qualification");
-    }
+    const orchestration = captureRuntimeOrchestration({ kind: "self-update",
+      labels: input.restartAgents === false ? [] : finalPlan.restartAgentLabels,
+      source: { root: finalPlan.repoPath, previousSha: finalPlan.localCommit,
+        targetSha: finalPlan.sourceUpdateAvailable ? finalPlan.remoteCommit : finalPlan.localCommit } });
+    const activation = await runQualifiedRuntimeCutover(stagedRuntime,
+      { ...input, orchestration, leaseId: leaseResult.selfUpdateLease.id }, {
+        prepare: async () => {},
+        stop: () => stopRuntimeServices(orchestration),
+        stage: async () => {
+          if (finalPlan.sourceUpdateAvailable) await git(["merge", "--ff-only", finalPlan.remoteCommit], { cwd: finalPlan.repoPath, timeout: input.mergeTimeoutMs || 300_000 });
+          const current = await git(["rev-parse", `refs/heads/${finalPlan.branch}`], { cwd: finalPlan.repoPath });
+          if (current !== orchestration.source.targetSha) throw new Error("Source changed after exact hosted qualification");
+        },
+        start: () => startRuntimeServices(orchestration),
+        verify: () => verifyRuntimeServices(orchestration),
+      });
+    const currentCommit = orchestration.source.targetSha;
     const updatedReport = {
       ...finalPlan,
       status: "updated",
@@ -781,35 +748,18 @@ export async function runSelfUpdate(input = {}) {
         : `Published the active runtime from already-current ${finalPlan.branch} at ${shortCommit(currentCommit)}.`,
     };
 
-    updatedReport.runtimeDeployment = await activateRuntime(preparedRuntime, { ...input, deferCompletion: true, prune: false });
-
-    updatedReport.restartResults = await restartLaunchAgents(finalPlan.restartAgentLabels, input);
-    if (updatedReport.restartResults.some((r) => r.status === "failed")) throw new Error("Runtime worker restart failed");
-    await finishRuntimeActivation(preparedRuntime);
-    preparedRuntime = null;
+    updatedReport.runtimeDeployment = { ...stagedRuntime, activation };
+    updatedReport.restartResults = orchestration.services.map((service) => ({ label: service.label, status: service.loaded ? "restarted" : "skipped" }));
     updatedReport.notification = await sendSelfUpdateNotification(updatedReport, input);
     updatedReport.record = await recordSelfUpdateResult(updatedReport, input);
 
     return updatedReport;
   } catch (error) {
-    let recoveryError;
-    try {
-      if (preparedRuntime) {
-        await restoreRuntimeCurrent(preparedRuntime);
-        if (sourceAdvanced) {
-          const head = await git(["rev-parse", "HEAD"], { cwd: plan.repoPath });
-          const dirty = await git(["status", "--porcelain"], { cwd: plan.repoPath });
-          if (head !== plan.remoteCommit || dirty) throw new Error("Source changed during failed cutover; manual recovery required");
-          await git(["reset", "--keep", plan.localCommit], { cwd: plan.repoPath });
-        }
-        const restarted = await restartLaunchAgents(plan.restartAgentLabels, input);
-        if (restarted.some((r) => r.status === "failed")) throw new Error("Previous workers could not be resumed");
-        await finishRuntimeActivation(preparedRuntime);
-      }
-    } catch (failure) { recoveryError = failure; preserveLease = true; }
+    preserveLease = Boolean(error.recoveryFailed);
     const report = { ...plan, status: "runtime_deploy_failed", canUpdate: false, updated: false,
-      reason: recoveryError ? `${error.message}; recovery: ${recoveryError.message}. Maintenance remains active.` : error.message };
-    report.record = await recordSelfUpdateResult(report, input);
+      reason: error.message };
+    report.activationOperationId = error.activationOperationId;
+    report.record = preserveLease ? { status: "deferred", reason: "runtime_recovery_required" } : await recordSelfUpdateResult(report, input);
     return report;
   } finally {
     if (!preserveLease) await releaseSelfUpdateLease(leaseResult.selfUpdateLease, input);

@@ -107,12 +107,33 @@ export function withStudioOpsMaintenanceFences(roots, leaseId, authorityDatabase
       db.exec("PRAGMA foreign_keys = ON");
       db.exec("BEGIN IMMEDIATE");
       held.begun = true;
+      if (transition?.releaseLease && transition.operation.closedAt) {
+        const meta = JSON.parse(db.prepare("SELECT payload FROM state_meta WHERE singleton_id = 1").get()?.payload || "{}");
+        const operation = meta.runtimeActivationOperations?.[transition.operation.id];
+        if (!operation?.settledAt || operation.bindingDigest !== transition.operation.bindingDigest) throw new Error("Terminal migration record changed.");
+        const lease = meta.selfUpdateLease;
+        if (lease) {
+          if (![leaseId, transition.previousLeaseId, ...(transition.operation.previousLeaseIds || [])].includes(lease.id)) throw new Error("Runtime maintenance lease changed.");
+          if (String(lease.ownerPid) !== String(process.pid)) {
+            try { process.kill(Number(lease.ownerPid), 0); throw new Error("Runtime maintenance owner remains active."); }
+            catch (error) { if (error.code !== "ESRCH") throw error; }
+          }
+          delete meta.selfUpdateLease;
+        }
+        operation.closedAt = transition.operation.closedAt;
+        db.prepare("UPDATE state_meta SET payload = ?, version = version + 1 WHERE singleton_id = 1").run(JSON.stringify(meta));
+        continue;
+      }
       if (db.prepare("SELECT id FROM runs WHERE status = 'running' LIMIT 1").get()) throw new Error("Active workers prevent runtime cutover.");
       const meta = JSON.parse(db.prepare("SELECT payload FROM state_meta WHERE singleton_id = 1").get()?.payload || "{}");
       let lease = currentLease(meta);
-      if (!lease && transition?.recoveryLease && meta.selfUpdateLease?.id === transition.previousLeaseId
+      if (transition?.recoveryLease && [transition.previousLeaseId, ...(transition.operation.previousLeaseIds || [])].includes(meta.selfUpdateLease?.id)
         && transition.recoveryLease.id === leaseId && String(transition.recoveryLease.ownerPid) === String(process.pid)
         && Date.parse(transition.recoveryLease.expiresAt) > Date.now()) {
+        if (String(meta.selfUpdateLease.ownerPid) !== String(process.pid)) {
+          try { process.kill(Number(meta.selfUpdateLease.ownerPid), 0); throw new Error("Migrated maintenance owner remains active."); }
+          catch (error) { if (error.code !== "ESRCH") throw error; }
+        }
         meta.selfUpdateLease = transition.recoveryLease;
         lease = meta.selfUpdateLease;
       }
@@ -122,6 +143,7 @@ export function withStudioOpsMaintenanceFences(roots, leaseId, authorityDatabase
         const operation = meta.runtimeActivationOperations?.[transition.operation.id];
         if (!operation || operation.bindingDigest !== transition.operation.bindingDigest) throw new Error("Migrated runtime operation does not match its source.");
         operation.status = transition.status;
+        if (transition.operation.settledAt) operation.settledAt = transition.operation.settledAt;
         if (transition.releaseLease && meta.selfUpdateLease?.id === leaseId) delete meta.selfUpdateLease;
         db.prepare("UPDATE state_meta SET payload = ?, version = version + 1 WHERE singleton_id = 1").run(JSON.stringify(meta));
       }
@@ -156,6 +178,9 @@ export async function acquireStudioOpsMaintenanceLease(workingRoot, input = {}) 
     }
     const meta = JSON.parse(row.payload || "{}");
     assertIdleClaims(meta);
+    if (Object.values(meta.runtimeActivationOperations || {}).some((op) => op.orchestration && !op.closedAt)) {
+      throw new Error("Exact runtime operation recovery is required before acquiring maintenance.");
+    }
     const activeLease = currentLease(meta, input.nowMs);
     if (activeLease) {
       throw new Error(`StudioOps maintenance is already in progress until ${activeLease.expiresAt}.`);
@@ -202,6 +227,9 @@ export async function releaseStudioOpsMaintenanceLease(workingRoot, leaseId) {
     if (meta.selfUpdateLease?.id !== leaseId) {
       db.exec("COMMIT");
       return false;
+    }
+    if (Object.values(meta.runtimeActivationOperations || {}).some((op) => op.orchestration && !op.closedAt)) {
+      throw new Error("Unsettled runtime orchestration retains maintenance.");
     }
     delete meta.selfUpdateLease;
     const now = new Date().toISOString();

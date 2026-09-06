@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
-import { access, chmod, copyFile, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -27,7 +27,7 @@ import {
   missionControlDataDir,
 } from "../src/runtime-paths.js";
 import { launchAgentPath } from "../src/launch-agent-environment.js";
-import { runQualifiedRuntimeCutover } from "../src/runtime-activation.js";
+import { runQualifiedRuntimeCutover, captureRuntimeOrchestration, markRuntimeOrchestration, reconcileRuntimeOperation } from "../src/runtime-activation.js";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = path.resolve(process.cwd());
@@ -74,6 +74,7 @@ Usage:
   npm run uninstall-agents
   npm run status-agents
   node scripts/install-launchagents.js verify [--json]
+  node scripts/install-launchagents.js recover <operation-id>
 
 Optional environment:
   STUDIOOPS_HOME=~/.codex/studioops  Local-only root for all StudioOps operational state
@@ -159,22 +160,6 @@ async function rootHasLocalState(root) {
     if (await pathExists(candidate)) return true;
   }
   return false;
-}
-
-async function snapshotLaunchAgentFiles(templateList) {
-  const snapshots = new Map();
-  for (const template of templateList) {
-    const target = targetPathForLabel(template.label);
-    snapshots.set(target, (await pathExists(target)) ? await readFile(target, "utf8") : null);
-  }
-  return snapshots;
-}
-
-async function restoreLaunchAgentFiles(snapshots) {
-  for (const [target, contents] of snapshots) {
-    if (contents === null) await rm(target, { force: true });
-    else await writeFile(target, contents, "utf8");
-  }
 }
 
 async function setPlistEnvironment(target, nodePath) {
@@ -442,11 +427,8 @@ async function install() {
     throw new Error("Select the active qualification database with STUDIOOPS_ROOT (and its config root) before installation; source and authority roots differ.");
   }
   const installed = [];
-  let previousPlists = null;
   let maintenanceReleased = false;
   let migrationResult = null;
-  let migrationAttempted = false;
-  let migrationTargetExisted = false;
   let stagedRuntime = null;
 
   const releaseMaintenance = async () => {
@@ -458,20 +440,17 @@ async function install() {
   };
 
   let canonicalSourceRoot = "";
-  const previousLabels = () => templateList
-    .filter((template) => previousPlists?.get(targetPathForLabel(template.label)) !== null)
-    .map((template) => template.label);
   try {
     for (const root of maintenanceRoots) {
       await acquireStudioOpsMaintenanceLease(root, { id: maintenanceId });
     }
     stagedRuntime = await deployRuntime({ sourceRoot: repoRoot, runtimeRoot, activate: false });
+    const orchestration = captureRuntimeOrchestration({ kind: "installer", labels: templateList.map((template) => template.label), targetRoot: workingRoot });
     await runQualifiedRuntimeCutover(stagedRuntime, {
-      leaseId: maintenanceId, maintenanceRoots, maintenanceTargetRoot: workingRoot,
+      orchestration, leaseId: maintenanceId, maintenanceRoots, maintenanceTargetRoot: workingRoot,
     }, {
       prepare: async () => {
         canonicalSourceRoot = await ensureSourceCheckout();
-        previousPlists = await snapshotLaunchAgentFiles(templateList);
       },
       stop: async () => {
         for (const template of templateList) {
@@ -491,8 +470,6 @@ async function install() {
       console.log(`Migrated legacy StudioOps workspace directories: ${homeMigration.copied.join(", ")}.`);
     }
     if (migrationRoot && path.resolve(migrationRoot) !== workingRoot) {
-      migrationAttempted = true;
-      migrationTargetExisted = await pathExists(workingRoot);
       migrationResult = await migrateLocalStudioOpsState({
         sourceRoot: migrationRoot,
         targetRoot: workingRoot,
@@ -502,6 +479,7 @@ async function install() {
       });
       console.log(`Migrated StudioOps working state from ${migrationRoot} to ${workingRoot}.`);
       if (migrationResult.backupPath) console.log(`Migration backup: ${migrationResult.backupPath}`);
+      await markRuntimeOrchestration(stagedRuntime, "migrated");
     }
     await ensureWorkingRoot();
     await mkdir(logDir, { recursive: true, mode: 0o700 });
@@ -511,6 +489,7 @@ async function install() {
       const rendered = renderTemplate(await readFile(template.source, "utf8"), stagedRuntime, canonicalSourceRoot, nodePath);
       await writeFile(target, rendered, "utf8");
       await setPlistEnvironment(target, nodePath);
+      await markRuntimeOrchestration(stagedRuntime, "replacing_plists");
     }
       },
       start: async () => {
@@ -521,22 +500,6 @@ async function install() {
         }
       },
       verify: () => assertLabelsLoaded(templateList.map((template) => template.label)),
-      restore: async () => {
-        if ((migrationResult?.status === "migrated" || (migrationAttempted && !migrationTargetExisted))
-          && await pathExists(workingRoot)) {
-          const quarantinePath = `${workingRoot}.failed-${new Date().toISOString().replace(/[:.]/g, "-")}`;
-          await rename(workingRoot, quarantinePath);
-          console.error(`Quarantined failed StudioOps migration at ${quarantinePath}.`);
-        }
-        await restoreLaunchAgentFiles(previousPlists);
-      },
-      resume: async () => {
-        for (const label of previousLabels()) {
-          await launchctl(["bootstrap", `gui/${uid}`, targetPathForLabel(label)]);
-          await launchctl(["enable", `gui/${uid}/${label}`], { ignoreErrors: true });
-        }
-      },
-      verifyPrevious: () => assertLabelsLoaded(previousLabels()),
     });
     await releaseMaintenance();
     await pruneRuntimeReleases(stagedRuntime).catch((pruneError) => {
@@ -636,6 +599,10 @@ async function main() {
   if (command === "--help" || command === "help") {
     usage();
     return;
+  }
+  if (command === "recover") {
+    if (process.argv.length !== 4) throw new Error("Usage: install-launchagents.js recover <operation-id>");
+    console.log(JSON.stringify(await reconcileRuntimeOperation(process.argv[3]))); return;
   }
   if (command === "install") return install();
   if (command === "uninstall") return uninstall();

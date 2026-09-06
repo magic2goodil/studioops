@@ -6471,14 +6471,18 @@ function runtimeLease(coordinates, input, operation) {
   const current = coordinates.meta.selfUpdateLease;
   const active = current && Date.parse(current.expiresAt) > Date.now();
   const expectedId = operation?.leaseId || input.leaseId;
-  if (active) {
+  if (input.action === "recover" && (!current || current.id !== expectedId)) runtimeActivationError("maintenance_lease_mismatch");
+  if (input.action === "recover" && current && String(current.ownerPid) !== String(process.pid)) {
+    try { process.kill(Number(current.ownerPid), 0); runtimeActivationError("maintenance_owner_active"); }
+    catch (error) { if (error.code !== "ESRCH") throw error; }
+  } else if (active) {
     if (current.id !== expectedId || String(current.ownerPid) !== String(process.pid)) runtimeActivationError("maintenance_lease_mismatch");
     return current;
   }
   if (input.action === "commit" || input.action === "finish") runtimeActivationError("maintenance_lease_expired");
   const now = Date.now();
   const lease = { id: `runtime_${randomUUID()}`, ownerPid: String(process.pid), startedAt: new Date(now).toISOString(),
-    expiresAt: new Date(now + 10 * 60 * 1000).toISOString(), reason: "qualified runtime cutover" };
+    expiresAt: operation?.orchestration ? "9999-12-31T23:59:59.999Z" : new Date(now + 10 * 60 * 1000).toISOString(), reason: "qualified runtime cutover" };
   coordinates.meta.selfUpdateLease = lease;
   if (operation) operation.ownsLease = true;
   return lease;
@@ -6505,6 +6509,7 @@ export async function prepareRuntimeActivationRecord(input, admission, filesyste
       && ["prepared", "activated"].includes(op.status))) runtimeActivationError("recovery_required");
     if (Object.keys(operations).length >= 128) runtimeActivationError("history_limit");
     const lease = runtimeLease(coordinates, input);
+    if (input.orchestration) lease.expiresAt = "9999-12-31T23:59:59.999Z";
     const targetDatabase = input.targetDatabase || DATABASE_FILE;
     if (targetDatabase !== DATABASE_FILE) {
       const databases = (input.maintenanceRoots || []).map((root) => path.join(path.resolve(root), "data", "mission-control.sqlite3"));
@@ -6518,6 +6523,7 @@ export async function prepareRuntimeActivationRecord(input, admission, filesyste
       maintenanceRoots: structuredClone(input.maintenanceRoots || []),
       authorityDatabase: DATABASE_FILE,
       targetDatabase,
+      orchestration: input.orchestration || null,
       status: "prepared", leaseId: lease.id, initialLeaseId: lease.id, ownsLease: lease.id !== input.leaseId, preparedAt: new Date().toISOString() };
     operation.bindingDigest = createHash("sha256").update(JSON.stringify(operation)).digest("hex");
     filesystem.prepare(structuredClone(operation), () => assertRuntimeAdmission(coordinates, admission, operation.target));
@@ -6558,6 +6564,8 @@ export async function recoverRuntimeActivationRecord(input, filesystem) {
     filesystem.assertRecoverable(structuredClone(operation));
     const lease = runtimeLease(coordinates, { action: "recover" }, operation);
     if (operation.leaseId !== lease.id) {
+      operation.previousLeaseIds = [...new Set([...(operation.previousLeaseIds || []), operation.leaseId])];
+      if (operation.previousLeaseIds.length > 16) runtimeActivationError("history_limit");
       operation.previousLeaseId = operation.leaseId;
       operation.recoveryLease = structuredClone(lease);
     }
@@ -6596,8 +6604,56 @@ export async function settleRuntimeActivationRecord(input, filesystem) {
   return mutateRuntimeActivationState(input, (coordinates) => {
     const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
     if (!operation || !["completed", "rolled_back"].includes(operation.status)) runtimeActivationError("recovery_not_permitted");
+    operation.settledAt = new Date().toISOString();
     filesystem.settle(structuredClone(operation));
-    if (operation.ownsLease && coordinates.meta.selfUpdateLease?.id === operation.leaseId) delete coordinates.meta.selfUpdateLease;
+    if (operation.ownsLease && !operation.orchestration && coordinates.meta.selfUpdateLease?.id === operation.leaseId) delete coordinates.meta.selfUpdateLease;
+    return { value: structuredClone(operation) };
+  });
+}
+
+/** Journal-only orchestration transitions share the runtime operation fence. */
+export async function runtimeOrchestrationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation?.orchestration || operation.settledAt) runtimeActivationError("recovery_not_permitted");
+    const lease = runtimeLease(coordinates, { action: input.recover ? "recover" : "commit" }, operation);
+    if (operation.leaseId !== lease.id) {
+      operation.previousLeaseIds = [...new Set([...(operation.previousLeaseIds || []), operation.leaseId])];
+      if (operation.previousLeaseIds.length > 16) runtimeActivationError("history_limit");
+      operation.previousLeaseId = operation.leaseId; operation.recoveryLease = structuredClone(lease);
+    }
+    operation.leaseId = lease.id;
+    filesystem(structuredClone(operation));
+    return { value: structuredClone(operation) };
+  });
+}
+
+/** Terminal orchestration cleanup cannot regain activation or rollback authority. */
+export async function closeRuntimeOrchestrationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation?.orchestration || !operation.settledAt || operation.closedAt) runtimeActivationError("recovery_not_permitted");
+    const lease = coordinates.meta.selfUpdateLease;
+    if (lease) {
+      if (lease.id !== operation.leaseId) runtimeActivationError("maintenance_lease_mismatch");
+      if (String(lease.ownerPid) !== String(process.pid)) {
+        try { process.kill(Number(lease.ownerPid), 0); runtimeActivationError("maintenance_owner_active"); }
+        catch (error) { if (error.code !== "ESRCH") throw error; }
+      }
+    }
+    operation.closedAt = new Date().toISOString();
+    filesystem(structuredClone(operation));
+    if (lease) delete coordinates.meta.selfUpdateLease;
+    return { value: structuredClone(operation) };
+  });
+}
+
+/** Only seals already-committed cleanup; it never acquires a recovery lease. */
+export async function sealRuntimeOrchestrationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation?.orchestration || !operation.settledAt || !operation.closedAt) runtimeActivationError("recovery_not_permitted");
+    filesystem(structuredClone(operation));
     return { value: structuredClone(operation) };
   });
 }

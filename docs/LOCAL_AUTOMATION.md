@@ -628,7 +628,20 @@ Preparation verifies the actual prior runtime against the independently signed r
 
 The final SQLite fence rereads the current source tasks and all bounded same-source/SHA/cycle reviews, including replacement, revoked and skipped rows. Current workflow routing and signed v2 applicability must still agree; the pre-observation snapshot and manifest review IDs alone cannot authorize activation.
 
-Recovery accepts only the recorded immediately prior verified target for that unfinished operation. `restoreRuntimeCurrent` no longer accepts an arbitrary `previousCurrentTarget`; crash reconciliation uses the durable operation ID through `recoverRuntimeActivation`, followed by `completeRuntimeRecovery` after prior workers are verified. A private journal and create-only consumed/authority-root checkpoints outside both SQLite copies prevent stale database or journal replay from reviving authority. A completed operation grants no rollback authority. Missing initial distribution authority fails closed with `bootstrap_qualification_missing`; this installation path has no bootstrap or local-test exemption.
+Before stopping services or replacing plists, the installer and self-updater durably record the exact prior loaded/disabled service set, plist bytes and permissions, source branch/SHAs, migration destination, authority/config roots and orchestration phase in the private operation journal. The operation ID is printed before effects begin. Unfinished orchestration blocks workflow writes regardless of a stale expiry value. Its lease remains unexpired until explicit closure so previous runtime versions also honor maintenance; expiry is never proof that recovery is safe.
+
+Use the reviewed candidate's CLI to reconcile after process death:
+
+```bash
+node /path/to/reviewed-studioops/src/mission-control-cli.js runtime-recover <operation-id>
+# Equivalent entrypoints:
+node scripts/install-launchagents.js recover <operation-id>
+node src/mission-control-self-update.js recover <operation-id>
+```
+
+These commands accept only the recorded operation ID. They locate its journal using the existing runtime-root configuration, select the recorded authority database/config root in a fresh process when necessary, and reject root-switched direct imports, active recovery owners, changed bindings and settled/replayed operations. Retain the old authority root and reviewed candidate checkout until the operation is settled. Recovery stops the recorded services, quarantines the exact uncertain migration destination, restores only the recorded prior runtime/source/plists, resumes the prior loaded/disabled service set, and verifies it before settling and releasing maintenance. A failed verification retains maintenance. An interruption after durable settlement can only finish already-verified bookkeeping and lease release. A fenced `closedAt` marker records completed cleanup across the source and target roots, followed by an external create-only closure seal. A crash between those writes permits only sealing the committed closure. The external seal rejects replay even from stale database copies; neither path regains rollback authority.
+
+Private owner-only, bounded, atomic/fsynced journals and create-only closure/consumed/authority-root checkpoints live outside both SQLite copies. Interrupted create-only writes can reconcile only their exact same-inode private temporary link under the source fence. `restoreRuntimeCurrent` cannot take an arbitrary previous target, and low-level runtime-only recovery functions reject orchestrated operations. Missing initial distribution authority fails closed with `bootstrap_qualification_missing`; this installation path has no bootstrap or local-test exemption.
 
 ## Uninstall
 
