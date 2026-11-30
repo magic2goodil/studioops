@@ -1032,7 +1032,7 @@ test("local preflight never prepares GitHub auth and creates an isolated no-orig
   }
 });
 
-test("prepared GitHub workspaces enforce exact-SHA validation through the git executable", async () => {
+test("prepared GitHub workspaces enforce exact-SHA validation with or without the Git wrapper", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "studioops-git-hook-workspace-"));
   try {
     const repoPath = await createRepository(root);
@@ -1043,6 +1043,7 @@ test("prepared GitHub workspaces enforce exact-SHA validation through the git ex
     await git(repoPath, ["push", "--set-upstream", "origin", "main"]);
 
     const marker = path.join(root, "validation-ran.txt");
+    const rejectValidation = path.join(root, "fail-validation");
     const run = {
       ...builderRun({
         id: "run_git_hook_workspace",
@@ -1057,12 +1058,12 @@ test("prepared GitHub workspaces enforce exact-SHA validation through the git ex
         repoUrl: remotePath,
         workflowMode: "github",
         defaultBranch: "main",
-        validationCommands: [`printf validated > ${JSON.stringify(marker)}`],
+        validationCommands: [`test ! -e ${JSON.stringify(rejectValidation)} && printf validated > ${JSON.stringify(marker)}`],
       },
     };
     const workspace = await prepareRunWorkspace(run, {
       workspaceRoot: path.join(root, "workspaces"),
-      validationHookRoot: path.join(root, "runtime"),
+      validationHookRoot: path.join(root, "runner's runtime"),
       persistRunWorkspace: async () => {},
     }, { write() {} });
     await writeFile(path.join(workspace.workspacePath, "candidate.txt"), "candidate\n", "utf8");
@@ -1087,9 +1088,57 @@ test("prepared GitHub workspaces enforce exact-SHA validation through the git ex
     const attestation = await readPrePushValidationAttestation(
       run,
       workspace.workspacePath,
-      path.join(root, "runtime"),
+      path.join(root, "runner's runtime"),
     );
     assert.equal(attestation.outcome, "passed");
+
+    await rm(marker);
+    await writeFile(path.join(workspace.workspacePath, "candidate.txt"), "next candidate\n", "utf8");
+    await git(workspace.workspacePath, ["add", "candidate.txt"]);
+    await git(workspace.workspacePath, ["commit", "-m", "Next candidate"]);
+
+    // Emulate a login shell that restores PATH and a Git that ignores
+    // GIT_CONFIG_COUNT, while keeping command-scoped Git parameters intact.
+    const fallbackEnv = sdkClientOptions({
+      workflowMode: "github",
+      gitHooksPath: workspace.gitHooksPath,
+      path: process.env.PATH,
+    }, {
+      token: "fixture-only",
+      role: "builder",
+      app: { slug: "test-app" },
+      repo: { owner: "fixture", name: "demo" },
+      askpassPath: path.join(root, "unused-askpass"),
+    }).env;
+    fallbackEnv.PATH = process.env.PATH;
+    delete fallbackEnv.GIT_CONFIG_COUNT;
+    const gitOptions = {
+      cwd: workspace.workspacePath,
+      env: fallbackEnv,
+    };
+    const { stdout: credentialScope } = await execFileAsync("git", ["config", "--get", "credential.useHttpPath"], gitOptions);
+    assert.equal(credentialScope.trim(), "true");
+
+    const remoteRef = `refs/heads/${run.branchName}`;
+    const originalRemote = await git(remotePath, ["rev-parse", remoteRef]);
+    await writeFile(rejectValidation, "reject\n");
+    await assert.rejects(
+      execFileAsync("git", ["push", "origin", "HEAD"], gitOptions),
+      (error) => error.stderr.includes("StudioOps blocked this push"),
+    );
+    assert.equal(await git(remotePath, ["rev-parse", remoteRef]), originalRemote);
+
+    await rm(rejectValidation);
+    await execFileAsync("git", ["push", "origin", "HEAD"], gitOptions);
+    assert.equal(await git(remotePath, ["rev-parse", remoteRef]), await git(workspace.workspacePath, ["rev-parse", "HEAD"]));
+    assert.equal(await readFile(marker, "utf8"), "validated");
+    const nextAttestation = await readPrePushValidationAttestation(
+      run,
+      workspace.workspacePath,
+      path.join(root, "runner's runtime"),
+    );
+    assert.equal(nextAttestation.outcome, "passed");
+    assert.notEqual(attestation.path, nextAttestation.path);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
