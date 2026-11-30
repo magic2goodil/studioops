@@ -12,6 +12,7 @@ import {
   createSecretRedactor,
   formatGitHubAppAuthForLog,
   formatGitHubAppAuthForPrompt,
+  appendGitConfigParameters,
   githubAppAuthEnv,
   githubAppAuthSecrets,
   parseGitHubRepoUrl,
@@ -507,14 +508,15 @@ async function installPrePushValidationHook(run, log, input = {}) {
 
 export function withGitHooksEnv(env, hooksPath) {
   if (!hooksPath) return env;
-  const count = Math.max(0, Number(env.GIT_CONFIG_COUNT || 0));
   const wrapperDirectory = path.join(hooksPath, "bin");
   return {
     ...env,
     PATH: [wrapperDirectory, env.PATH || ""].filter(Boolean).join(path.delimiter),
-    GIT_CONFIG_COUNT: String(count + 1),
-    [`GIT_CONFIG_KEY_${count}`]: "core.hooksPath",
-    [`GIT_CONFIG_VALUE_${count}`]: hooksPath,
+    // Login shells can replace PATH. Older Git versions still honor this
+    // configuration when they do not recognize GIT_CONFIG_COUNT.
+    GIT_CONFIG_PARAMETERS: appendGitConfigParameters(env.GIT_CONFIG_PARAMETERS, [
+      ["core.hooksPath", hooksPath],
+    ]),
   };
 }
 
