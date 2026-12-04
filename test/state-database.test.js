@@ -2110,7 +2110,7 @@ test("slow replay leaves the writer free and rebases after unrelated commits", a
         if (attempts === 1) { started(); await firstPause; }
         else { replayStarted(); await replayPause; }
         state.meta.slow = true;
-      }, { operationName: "test.replay_consumer" });
+      }, { operationName: "test.replay_consumer", allowIdlePollSnapshot: true });
       await first;
       await mutateState((state) => { state.meta.fast = true; });
       const before = await readDatabaseStateCached();
@@ -2347,7 +2347,37 @@ test("a stale no-op is reevaluated after another writer changes its input", asyn
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("maintenance acquired during no-op preparation still blocks its commit", async () => {
+test("idle automation tolerates a concurrent write and sees it on the next tick", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "mc-sqlite-idle-poll-"));
+  try {
+    await writeLegacyState(root);
+    await runStoreScript(root, `
+      import assert from "node:assert/strict";
+      import { DatabaseSync } from "node:sqlite";
+      import { mutateState, automationTick } from ${JSON.stringify(storeModuleUrl)};
+      import { DATABASE_FILE } from ${JSON.stringify(stateDatabaseModuleUrl)};
+      await mutateState((state) => { state.meta.operatorPause = { active: true, reason: "initial" }; });
+      const db = new DatabaseSync(DATABASE_FILE);
+      const version = () => db.prepare("SELECT version FROM state_meta").get().version;
+      const before = version(), now = Date.now();
+      let reads = 0;
+      const first = await automationTick({ get nowMs() {
+        if (++reads === 1) db.prepare("UPDATE state_meta SET version = version + 1, payload = json_set(payload, '$.operatorPause.reason', 'changed')").run();
+        return now;
+      } });
+      assert.equal(first.pauseReason, "initial");
+      assert.equal(reads, 1);
+      assert.equal(version(), before + 1);
+      const recorded = db.prepare("SELECT outcome, retry_count FROM database_contention_events WHERE operation_name = 'automation.tick'").get();
+      assert.equal(recorded.outcome, "noop");
+      assert.equal(recorded.retry_count, 0);
+      assert.equal((await automationTick()).pauseReason, "changed");
+      db.close();
+    `);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("maintenance acquired during idle poll preparation still blocks its commit", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "mc-sqlite-noop-maintenance-"));
   try {
     await writeLegacyState(root);
@@ -2357,7 +2387,7 @@ test("maintenance acquired during no-op preparation still blocks its commit", as
       let ready, resume;
       const started = new Promise(resolve => { ready = resolve; });
       const pause = new Promise(resolve => { resume = resolve; });
-      const noop = mutateState(async () => { ready(); await pause; });
+      const noop = mutateState(async () => { ready(); await pause; }, { allowIdlePollSnapshot: true });
       await started;
       await mutateState(state => { state.meta.selfUpdateLease = { id: "maintenance_test", ownerPid: "other", expiresAt: new Date(Date.now()+60000).toISOString() }; });
       const rejection = assert.rejects(noop, { code: "STUDIOOPS_MAINTENANCE" });

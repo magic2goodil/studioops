@@ -4678,7 +4678,7 @@ export async function automationTick(input = {}) {
       });
     }
     return { actions };
-  }, { operationName: "automation.tick" });
+  }, { operationName: "automation.tick", allowIdlePollSnapshot: true });
 }
 
 const ACTIVE_DISK_INCIDENT_STATES = new Set(["reclaiming", "awaiting_health", "degraded"]);

@@ -851,13 +851,6 @@ export function enqueueBudgetPauseNotificationsInState(state, input = {}) {
   return created;
 }
 
-async function enqueueBudgetPauseNotifications(input = {}) {
-  if (input.state) return enqueueBudgetPauseNotificationsInState(input.state, input);
-  return mutateState((state) => enqueueBudgetPauseNotificationsInState(state, input), {
-    operationName: "notification.enqueue_budget_pauses",
-  });
-}
-
 export function notificationRetryReady(item, nowMs = Date.now()) {
   if (item.notificationStatus !== "failed") return true;
   if (Number(item.notificationAttempts || 0) >= MAX_NOTIFICATION_ATTEMPTS) return false;
@@ -1195,10 +1188,19 @@ export async function markBudgetPauseNotificationAttempt(taskId, expectedFingerp
 
 export async function sendPendingNotifications(input = {}) {
   if (!input.dryRun) {
-    await escalateDueNotifications(input);
-    await enqueueReleaseCandidateNotifications(input);
-    await enqueueFailureCircuitNotifications(input);
-    await enqueueBudgetPauseNotifications(input);
+    const prepareOutbox = (state) => {
+      escalateDueNotificationsInState(state, input);
+      enqueueReleaseCandidateNotificationsInState(state, input);
+      enqueueFailureCircuitNotificationsInState(state, input);
+      enqueueBudgetPauseNotificationsInState(state, input);
+    };
+    if (input.state) prepareOutbox(input.state);
+    else {
+      await mutateState(prepareOutbox, {
+        operationName: "notification.prepare_outbox",
+        allowIdlePollSnapshot: true,
+      });
+    }
   }
   const plan = await planNotifications(input);
   const outboxItems = plan.pending.filter((item) => item.notificationType === "outbox");
