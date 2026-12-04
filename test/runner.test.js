@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { chmod, lstat, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { promisify } from "node:util";
 import { projectFromConfig } from "../src/config.js";
@@ -20,6 +21,7 @@ import {
   completeRun,
   completeRunAfterExecution,
   failureEvidenceForRun,
+  linkFreshRunThreadInState,
   observeRunOutput,
   automationPauseReason,
   performGitHubRemoteRecoveryProbe,
@@ -45,6 +47,7 @@ import {
 } from "../src/failure-containment.js";
 import { materializeLocalCandidate } from "../src/workspace.js";
 import { claimRunWorkspaceCandidatesInState, eligibleRunWorkspaceSnapshotsInState, resumeBudgetPauseInState } from "../src/store.js";
+import { createHermeticTestEnvironment } from "../scripts/test-environment.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -572,6 +575,113 @@ function builderRun(patch = {}) {
     ...patch,
   };
 }
+
+test("an SDK continuation launches once without reopening the inherited chat", async () => {
+  const isolated = await createHermeticTestEnvironment();
+  try {
+    const repoPath = await createRepository(isolated.testRoot);
+    const baseCommit = await git(repoPath, ["rev-parse", "HEAD"]);
+    const origin = path.join(isolated.testRoot, "origin.git");
+    await git(repoPath, ["clone", "--bare", repoPath, origin]);
+    await git(repoPath, ["remote", "add", "origin", origin]);
+    const stub = fileURLToPath(new URL("./fixtures/codex-fresh-thread", import.meta.url));
+    const state = fixtureState({ status: "in_progress", assignedAgentRole: "builder", assignedThreadId: "older-chat", integrationStatus: "" });
+    Object.assign(state.projects[0], { repoPath, workflowMode: "github" });
+    state.runs = [builderRun({
+      status: "queued", provider: "codex-sdk", workflowMode: "github", prUrl: "",
+      threadId: "older-chat", prompt: "Continue from the saved task evidence.",
+    })];
+    const result = await execFileAsync(process.execPath, ["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import { readFile } from "node:fs/promises";
+      import { mutateState, readState } from ${JSON.stringify(new URL("../src/store.js", import.meta.url).href)};
+      import { claimRuns, failureEvidenceForRun, runClaimedRun } from ${JSON.stringify(new URL("../src/runner.js", import.meta.url).href)};
+      import { claimFailureContainmentPaidAttempt, readFailureIncidents } from ${JSON.stringify(new URL("../src/state-database.js", import.meta.url).href)};
+      const fixture = ${JSON.stringify(state)};
+      await mutateState(state => Object.assign(state, fixture));
+      // Use the production claim and runner with an already verified local Git fixture.
+      const admission = { creditPolicy: { enabled: false }, preflightRun: async () => ({
+        ok: true, workflowMode: "github", gitAuthStrategy: "inherited-ssh", originUrl: ${JSON.stringify(origin)},
+        baseRef: "origin/main", baseCommit: ${JSON.stringify(baseCommit)},
+      }) };
+      const [claimed] = await claimRuns(admission);
+      assert.equal(claimed.previousThreadId, "older-chat");
+      assert.equal(claimed.threadId, "");
+      const execution = {
+        codexBin: ${JSON.stringify(stub)}, workspaces: false,
+        workspaceRoot: ${JSON.stringify(path.join(isolated.testRoot, "runner-workspaces"))},
+        networkAccessEnabled: false,
+      };
+      const run = await runClaimedRun(claimed, execution);
+      assert.equal(run.status, "failed");
+      assert.match(run.notes, /fixture turn ended after linking/);
+      const after = await readState();
+      assert.equal(after.runs[0].threadId, "new-fixture-chat");
+      assert.equal(after.runs[0].previousThreadId, "older-chat");
+      assert.equal(after.tasks[0].assignedThreadId, "older-chat");
+      assert.equal(after.runs[0].workspaceStrategy, "worktree");
+      assert.notEqual(after.runs[0].workspacePath, fixture.projects[0].repoPath);
+      assert.equal(after.events.filter(event => event.type === "run_thread_linked").length, 1);
+      const argvPath = process.env.STUDIOOPS_DATA_DIR + "/sdk-exec-argv";
+      const firstLaunch = await readFile(argvPath, "utf8");
+      const args = firstLaunch.split("\\n");
+      assert.equal(args.filter(arg => arg === "exec").length, 1);
+      assert.ok(!args.includes("resume") && !args.includes("older-chat"));
+
+      // A legacy queued record is still bound by the earlier exhausted incident.
+      // Switching chats or discovering the new executable must not replenish it.
+      const blockedTask = { ...fixture.tasks[0], id: "task_2", title: "Exhausted continuation" };
+      const blocked = { ...fixture.runs[0], id: "run_2", taskId: blockedTask.id, branchName: "codex/exhausted-continuation" };
+      await mutateState(state => { state.tasks.push(blockedTask); state.runs.push(blocked); });
+      const exhausted = {
+        taskId: blocked.taskId, action: "continue_review", provider: "codex-sdk", reasonCode: "provider_unavailable",
+        evidence: failureEvidenceForRun(blocked, await readState(), { codexBin: "/synthetic/previous/codex" }),
+      };
+      assert.equal((await claimFailureContainmentPaidAttempt(exhausted)).admitted, true);
+      assert.equal((await claimFailureContainmentPaidAttempt(exhausted)).admitted, true);
+      const historical = await readFailureIncidents({ taskId: blocked.taskId });
+      const [blockedClaim] = await claimRuns(admission);
+      assert.equal(blockedClaim.previousThreadId, "older-chat");
+      const denied = await runClaimedRun(blockedClaim, execution);
+      assert.equal(denied.status, "cancelled");
+      assert.equal(denied.failureAttemptDenial.reason, "attempt_budget_exhausted");
+      const retained = await readFailureIncidents({ taskId: blocked.taskId });
+      assert.equal(retained.length, historical.length);
+      assert.equal(retained[0].incidentId, historical[0].incidentId);
+      assert.equal(retained[0].generation, historical[0].generation);
+      assert.equal(retained[0].paidAttempts, 2);
+      assert.equal(await readFile(argvPath, "utf8"), firstLaunch);
+      console.log("fresh SDK execution verified");
+    `], { env: isolated.env, timeout: 45000 });
+    assert.match(result.stdout, /fresh SDK execution verified/);
+    assert.equal(await git(repoPath, ["status", "--porcelain"]), "");
+    assert.equal(await git(repoPath, ["rev-parse", "HEAD"]), baseCommit);
+  } finally {
+    await isolated.cleanup();
+  }
+});
+
+test("a stale thread event cannot overwrite a newer run or an independently changed review link", () => {
+  const sha = "a".repeat(40);
+  const state = fixtureState({ reviewSubjectSha: sha, reviewSubjectCycle: 2, reviewCycle: 1,
+    reviewerThreadId: "operator-later-chat", reviewerThreadIds: { "lead-reviewer": "operator-later-chat" } }, {
+    startedAt: "2026-12-04T13:00:00.000Z", status: "running", group: "reviewer", role: "lead-reviewer",
+    reviewSubjectSha: sha, candidateCycle: 2, threadId: "", previousThreadId: "old-role-chat",
+  });
+  const claimed = { ...state.runs[0] };
+  assert.throws(() => linkFreshRunThreadInState(state, claimed, "old-role-chat"), /independent chat/);
+  linkFreshRunThreadInState(state, claimed, "fresh-role-chat");
+  assert.equal(state.runs[0].threadId, "fresh-role-chat");
+  assert.equal(state.tasks[0].reviewerThreadId, "operator-later-chat");
+  assert.equal(state.tasks[0].reviewerThreadIds[claimed.role], "operator-later-chat");
+  assert.throws(() => linkFreshRunThreadInState(state, claimed, "unexpected-chat"), /different chat binding/);
+  state.tasks[0].reviewSubjectSha = "b".repeat(40);
+  assert.throws(() => linkFreshRunThreadInState(state, claimed, "fresh-role-chat"), /running task or review candidate changed/);
+  state.tasks[0].reviewSubjectSha = sha;
+  state.runs[0].status = "completed";
+  assert.throws(() => linkFreshRunThreadInState(state, claimed, "fresh-role-chat"), /running task or review candidate changed/);
+  assert.equal(state.events.filter(event => event.type === "run_thread_linked").length, 1);
+});
 
 test("stale QA remediation runs are skipped before runner launch", () => {
   const report = planRunnableRuns(fixtureState(), { limit: 1 });

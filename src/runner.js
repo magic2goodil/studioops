@@ -100,6 +100,7 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_CODEX_BINS = [
   "/Applications/ChatGPT.app/Contents/Resources/codex",
   "/Applications/Codex.app/Contents/Resources/codex",
+  "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
 ];
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const RUN_OUTPUT_DIR = path.join(DATA_DIR, "run-outputs");
@@ -1904,6 +1905,7 @@ Automation rules:
 - Do not commit secrets, tokens, .env files, private user data, or unrelated changes.
 - If you discover necessary follow-up work, add it to StudioOps with \`node ${missionControlCli} add-task ...\`, including user story and acceptance criteria.
 - Keep code edits inside the repository path for this run. If it differs from the source repository path, you are in an isolated workspace; do not edit the source checkout directly.
+- Continue from the current task evidence and committed workspace. Avoid redoing work already recorded as complete.
 - Keep edits inside the work lane and file scope unless the task comment explicitly authorizes expanding scope.
 - When implementation/review work is ready, update the task and leave a clear StudioOps comment with changed files, validation, known gaps, branch/PR, and next review step.
 - If blocked, add a StudioOps comment explaining the blocker and set the task to an appropriate blocked/needs_changes state.
@@ -2807,6 +2809,11 @@ export async function claimRuns(input = {}) {
       run.fileScope = Array.isArray(run.fileScope) && run.fileScope.length ? run.fileScope : profile.fileScope;
       run.fileScopeExplicit = run.fileScopeExplicit === true || profile.fileScopeExplicit;
       run.provider = normalizeProvider(input.provider || run.provider);
+      if (run.provider === "codex-sdk" && run.threadId) {
+        // Dispatch can carry a chat link for context. This run does not own it.
+        run.previousThreadId = run.threadId;
+        run.threadId = "";
+      }
       const executionPolicy = resolveExecutionPolicy(findTask(state, run.taskId) || {}, run, input);
       run.model = run.model || executionPolicy.model || input.model;
       run.modelTier = run.modelTier || executionPolicy.modelTier || "";
@@ -3233,37 +3240,52 @@ export async function reconcileStaleRuns(input = {}) {
   return recovered;
 }
 
-async function persistRunThread(run, threadId) {
-  if (!threadId || run.threadId === threadId) return;
-  run.threadId = threadId;
-  await mutateState(async (state) => {
-    state.runs = state.runs || [];
-    state.tasks = state.tasks || [];
-    state.events = state.events || [];
-    const now = new Date().toISOString();
-    const liveRun = state.runs.find((item) => item.id === run.id);
-    if (liveRun) {
-      liveRun.threadId = threadId;
-      liveRun.updatedAt = now;
-    }
-    const task = state.tasks.find((item) => item.id === run.taskId);
-    if (task) {
-      if (run.group === "reviewer") {
-        task.reviewerThreadIds = { ...(task.reviewerThreadIds || {}), [run.role]: threadId };
-        task.reviewerThreadId = threadId;
-      }
-      else task.assignedThreadId = threadId;
+export function linkFreshRunThreadInState(state, run, threadId, now = new Date().toISOString()) {
+  const liveRun = (state.runs || []).find((item) => item.id === run.id);
+  const task = findTask(state, run.taskId);
+  const previousThreadId = run.previousThreadId || run.threadId || "";
+  if (liveRun?.status !== "running" || !run.startedAt || liveRun.startedAt !== run.startedAt
+    || liveRun.taskId !== run.taskId || liveRun.projectId !== run.projectId
+    || liveRun.role !== run.role || liveRun.group !== run.group || !task || task.projectId !== run.projectId
+    || task.workerHandoffBlock
+    || liveRun.reviewSubjectSha !== run.reviewSubjectSha || liveRun.candidateCycle !== run.candidateCycle
+    || (run.group === "reviewer" && (task.reviewSubjectSha !== run.reviewSubjectSha
+      || currentReviewCandidateCycle(task) !== run.candidateCycle))) {
+    throw new Error("The original running task or review candidate changed before its new chat could be linked.");
+  }
+  if (typeof threadId !== "string" || !/^[\w-]{1,128}$/.test(threadId) || threadId === previousThreadId
+    || (state.runs || []).some((other) => other.id !== run.id && other.threadId === threadId)) {
+    throw new Error("Codex did not return an independent chat for this run.");
+  }
+  if (liveRun.threadId === threadId && (liveRun.previousThreadId || "") === previousThreadId) return;
+  if ((liveRun.threadId || "") !== (run.threadId || "")
+    || (liveRun.previousThreadId || "") !== (run.previousThreadId || "")) {
+    throw new Error("The running task already has a different chat binding.");
+  }
+  liveRun.threadId = threadId;
+  if (previousThreadId) liveRun.previousThreadId = previousThreadId;
+  liveRun.updatedAt = now;
+  if (run.group === "reviewer") {
+    const roleThreadId = task.reviewerThreadIds?.[run.role] || "";
+    if (!roleThreadId || roleThreadId === previousThreadId) {
+      task.reviewerThreadIds = { ...task.reviewerThreadIds, [run.role]: threadId };
+      if (!task.reviewerThreadId || task.reviewerThreadId === previousThreadId) task.reviewerThreadId = threadId;
       task.updatedAt = now;
     }
-    state.events.push({
-      id: nextId(state.events, "event"),
-      type: "run_thread_linked",
-      projectId: run.projectId,
-      taskId: run.taskId,
-      message: `${run.id} linked to Codex thread ${threadId}`,
-      createdAt: now,
-    });
-  }, { operationName: "runner.persist_thread" });
+  } else if (!task.assignedThreadId) {
+    task.assignedThreadId = threadId;
+    task.updatedAt = now;
+  }
+  state.events ||= [];
+  state.events.push({
+    id: nextId(state.events, "event"),
+    type: "run_thread_linked",
+    projectId: run.projectId,
+    taskId: run.taskId,
+    runId: run.id,
+    message: `${run.id} linked to its own Codex thread ${threadId}`,
+    createdAt: now,
+  });
 }
 
 export function sdkThreadOptions(run, input = {}) {
@@ -3320,6 +3342,14 @@ async function runClaimedRunWithSdk(run, input = {}) {
   const discoveryArtifacts = [];
   let validationAttestation = null;
   let validationFailureWhileAttemptingHandoff = false;
+  let linkedThreadId = "";
+  const previousThreadId = run.previousThreadId || run.threadId || "";
+  const linkThread = async (threadId) => {
+    if (!threadId || threadId === linkedThreadId) return;
+    if (linkedThreadId) throw new Error("Codex returned more than one chat for this run.");
+    await mutateState((state) => linkFreshRunThreadInState(state, run, threadId), { operationName: "runner.persist_thread" });
+    linkedThreadId = threadId;
+  };
   const outputGuardState = { cumulativeCommandOutputChars: 0 };
   const outputGuard = normalizeRunOutputGuard(input.outputGuard);
 
@@ -3336,7 +3366,7 @@ async function runClaimedRunWithSdk(run, input = {}) {
     log.write(`Reasoning: ${run.modelReasoningEffort || input.modelReasoningEffort || DEFAULT_EXECUTION_POLICY.reasoningEffort}\n`);
     authContext = run.group === "architect" ? null : await prepareRunAuth(run, input);
     log.write(githubWorkflowAuthForLog(run, authContext));
-    const workspace = await prepareRunWorkspace(run, input, log, authContext);
+    const workspace = await prepareRunWorkspace(run, previousThreadId ? { ...input, useWorkspaces: true } : input, log, authContext);
     executionRun = await withExecutionImpactPlan(withExecutionWorkspace(run, workspace));
     executionRun = await withRepositoryContext(executionRun, input.repositoryContext);
     executionRun.failureEvidenceConfiguration = failureExecutionConfiguration(executionRun, input);
@@ -3353,7 +3383,7 @@ async function runClaimedRunWithSdk(run, input = {}) {
     }
     const prompt = runnerPrompt(executionRun, executionRun.project, authContext);
     log.write(`Repo: ${executionRun.project.repoPath}\n`);
-    log.write(`Existing thread: ${run.threadId || "(new thread)"}\n`);
+    log.write(`Prior chat reference: ${previousThreadId || "(none)"}; starting an independent thread\n`);
     log.write(`Timeout: ${Math.round(timeoutMs / 1000)}s\n\n`);
 
     const { Codex } = await import("@openai/codex-sdk");
@@ -3363,9 +3393,7 @@ async function runClaimedRunWithSdk(run, input = {}) {
       gitHooksPath: executionRun.gitHooksPath,
     }, authContext));
     const options = sdkThreadOptions(executionRun, input);
-    const thread = run.threadId
-      ? codex.resumeThread(run.threadId, options)
-      : codex.startThread(options);
+    const thread = codex.startThread(options);
     const stoppedBeforeLaunch = await stopHeldRunBeforeProviderStart(run.id, input);
     if (stoppedBeforeLaunch) { status = stoppedBeforeLaunch.status; return stoppedBeforeLaunch; }
     const { events } = await thread.runStreamed(prompt, { signal: controller.signal });
@@ -3395,7 +3423,7 @@ async function runClaimedRunWithSdk(run, input = {}) {
       }
       log.write(`${redactSecrets(JSON.stringify(observation.loggedEvent), githubAppAuthSecrets(authContext))}\n`);
       if (event.type === "thread.started") {
-        await persistRunThread(run, event.thread_id);
+        await linkThread(event.thread_id);
       } else if (event.type === "item.completed" && event.item?.type === "agent_message") {
         finalResponse = event.item.text || "";
       } else if (event.type === "turn.completed") {
@@ -3407,10 +3435,11 @@ async function runClaimedRunWithSdk(run, input = {}) {
       }
     }
 
-    if (thread.id) await persistRunThread(run, thread.id);
+    await linkThread(thread.id);
     notes = redactSecrets(finalResponse.trim(), githubAppAuthSecrets(authContext));
     await writeFile(lastMessagePath, notes, "utf8");
   } catch (error) {
+    controller.abort();
     status = "failed";
     notes = redactSecrets(error?.message || String(error), githubAppAuthSecrets(authContext));
     const outputGuardCode = [

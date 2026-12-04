@@ -90,7 +90,7 @@ deploy/local/com.codex.mission-control.runner.plist.example
 The runner supports two execution providers:
 
 - `codex-cli`: default, shells out to the local Codex CLI with `codex exec`
-- `codex-sdk`: uses `@openai/codex-sdk`, streams structured events, stores the Codex thread ID, and resumes the same task thread on later runs
+- `codex-sdk`: uses `@openai/codex-sdk`, streams structured events, and opens a fresh Codex thread for each admitted run
 
 Use the SDK provider for one sweep:
 
@@ -116,7 +116,7 @@ Or make it the default in `studioops.config.md`:
 }
 ```
 
-The SDK currently wraps the Codex CLI's structured JSON mode and persists threads in `~/.codex/sessions`. StudioOps records the returned thread ID on the run and on the task so later dispatches can resume it. If Codex Desktop surfaces those SDK-created sessions in the sidebar, they should appear as visible tasks; if not, the thread IDs still remain resumable through StudioOps.
+The SDK wraps the Codex CLI's structured JSON mode. StudioOps records the returned thread ID on the run. A chat link inherited from the task is kept in `previousThreadId` for reference. The runner carries forward the task's recorded handoff, repository scope, and exact review candidate in the new chat. A linked chat never serves as the SDK write target. SDK continuations with a prior chat use an isolated workspace for implementation and review, and architecture runs retain their read-only source workflow. Opening a new chat changes neither the run's admission nor its failure-attempt budget.
 
 ## Codex CLI
 
