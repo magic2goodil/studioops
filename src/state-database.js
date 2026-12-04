@@ -1150,7 +1150,7 @@ function writeStateToOpenDatabase(db, state, options = {}) {
 }
 
 function mutationSnapshot(state) {
-  const snapshot = { meta: JSON.stringify(state.meta || {}), tables: {} };
+  const snapshot = { meta: JSON.stringify(state.meta || {}), tables: {}, runAuthority: new Map() };
   for (const table of ENTITY_TABLES) {
     snapshot.tables[table] = new Map();
     for (const [sequence, item] of (state[table] || []).entries()) {
@@ -1158,6 +1158,18 @@ function mutationSnapshot(state) {
         sequence,
         payload: MUTABLE_ENTITY_TABLES.has(table) ? JSON.stringify(item) : "",
       });
+      if (table === "runs") {
+        // Keep the small authority preimage alongside the full diff payload.
+        // Run output and validation logs can dominate the snapshot size.
+        snapshot.runAuthority.set(item.id, {
+          identity: Object.fromEntries(NATIVE_WORKSPACE_IDENTITY_FIELDS.map(field => [field, item[field]])),
+          workspace: NATIVE_WORKSPACE_AUTHORITY_FIELDS.map(field => JSON.stringify(item[field])),
+          startedAt: item.startedAt,
+          status: item.status,
+          prepaidClaim: item.creditClaimAdmission?.fundingMode === "prepaid"
+            ? canonicalJson(item.creditClaimAdmission) : null,
+        });
+      }
       if (!MUTABLE_ENTITY_TABLES.has(table)) Object.freeze(item);
     }
   }
@@ -1410,12 +1422,11 @@ function assertOperatorCandidateIdle(state, verification, nowMs = Date.now()) {
 
 function assertNativeWorkspaceIngress(state, snapshot, options = {}) {
   for (const run of state.runs || []) {
-    const prior = snapshot.tables.runs.get(run.id)?.payload;
-    const previous = prior ? JSON.parse(prior) : null;
-    const workspaceChanged = NATIVE_WORKSPACE_AUTHORITY_FIELDS.some((field) => JSON.stringify(previous?.[field]) !== JSON.stringify(run[field]));
-    const hadWorkspace = previous && NATIVE_WORKSPACE_AUTHORITY_FIELDS.some((field) => Object.hasOwn(previous, field));
+    const previous = snapshot.runAuthority.get(run.id);
+    const workspaceChanged = NATIVE_WORKSPACE_AUTHORITY_FIELDS.some((field, index) => previous?.workspace[index] !== JSON.stringify(run[field]));
+    const hadWorkspace = previous?.workspace.some((value) => value !== undefined);
     if ((hadWorkspace || workspaceChanged) && previous
-      && NATIVE_WORKSPACE_IDENTITY_FIELDS.some((field) => previous[field] !== run[field])) {
+      && NATIVE_WORKSPACE_IDENTITY_FIELDS.some((field) => previous.identity[field] !== run[field])) {
       operatorCandidateError("native_workspace_run_identity_immutable");
     }
     if (workspaceChanged && (!previous || options.nativeWorkspaceCapability !== NATIVE_WORKSPACE_WRITE
@@ -1439,9 +1450,10 @@ function assertOperatorCandidateIngress(state, snapshot, options = {}, verifyOrd
   }
   let persistedRuns;
   for (const [id, prior] of snapshot.tables.tasks) {
+    if (tasks.has(id)) continue;
     const previous = JSON.parse(prior.payload);
-    if (previous.operatorIntake && !tasks.has(id)) operatorCandidateError("operator_intake_history_immutable");
-    if (previous.preexistingWorkDisposition && !tasks.has(id)) operatorCandidateError("preexisting_work_disposition_immutable");
+    if (previous.operatorIntake) operatorCandidateError("operator_intake_history_immutable");
+    if (previous.preexistingWorkDisposition) operatorCandidateError("preexisting_work_disposition_immutable");
   }
   for (const task of state.tasks || []) {
     const prior = snapshot.tables.tasks.get(task.id)?.payload;
@@ -3193,24 +3205,22 @@ function assertPrepaidLedgerTransition(state, snapshot, options = {}) {
   const next = state.meta?.prepaidCreditLedger;
   const reject = () => { throw new Error("Prepaid cumulative ledger changes require the native bounded run claim; history cannot be reset."); };
   const retained = new Map((state.runs || []).map(run => [run.id, run]));
-  for (const [id, row] of snapshot.tables.runs) {
-    const prior = JSON.parse(row.payload);
-    if (prior.creditClaimAdmission?.fundingMode !== "prepaid") continue;
+  for (const [id, prior] of snapshot.runAuthority) {
+    if (prior.prepaidClaim === null) continue;
     const current = retained.get(id);
     if (!current) {
       if (!["completed", "failed", "cancelled"].includes(prior.status)) reject();
       continue; // Terminal archive compaction keeps its cumulative charge in meta.
     }
-    if (current.taskId !== prior.taskId || current.projectId !== prior.projectId || current.startedAt !== prior.startedAt
-      || current.status === "queued" || canonicalJson(current.creditClaimAdmission ?? null) !== canonicalJson(prior.creditClaimAdmission)) reject();
+    if (current.taskId !== prior.identity.taskId || current.projectId !== prior.identity.projectId || current.startedAt !== prior.startedAt
+      || current.status === "queued" || canonicalJson(current.creditClaimAdmission ?? null) !== prior.prepaidClaim) reject();
   }
   const claims = (state.runs || []).filter(run => {
     if (run.creditClaimAdmission?.fundingMode !== "prepaid") return false;
-    const prior = snapshot.tables.runs.get(run.id);
-    const oldRun = prior ? JSON.parse(prior.payload) : null;
+    const oldRun = snapshot.runAuthority.get(run.id);
     return !oldRun || (oldRun.status !== "running" && run.status === "running")
       || (oldRun.startedAt !== run.startedAt)
-      || canonicalJson(oldRun.creditClaimAdmission ?? null) !== canonicalJson(run.creditClaimAdmission);
+      || oldRun.prepaidClaim !== canonicalJson(run.creditClaimAdmission);
   }).sort((a, b) => a.creditClaimAdmission.prepaidClaimSequence - b.creditClaimAdmission.prepaidClaimSequence);
   if (!claims.length && Object.hasOwn(previousMeta, "prepaidCreditLedger") === Object.hasOwn(state.meta || {}, "prepaidCreditLedger")
     && canonicalJson(previous ?? null) === canonicalJson(next ?? null)) return;
@@ -3218,10 +3228,10 @@ function assertPrepaidLedgerTransition(state, snapshot, options = {}) {
     || (Object.hasOwn(previousMeta, "prepaidCreditLedger") && !validPrepaidCreditLedger(previous)) || !validPrepaidCreditLedger(next)) reject();
   let total = previous?.committedEstimatedCredits || 0, count = previous?.claimCount || 0;
   for (const run of claims) {
-    const oldRun = JSON.parse(snapshot.tables.runs.get(run.id)?.payload || "null");
+    const oldRun = snapshot.runAuthority.get(run.id);
     const evidence = run.creditClaimAdmission;
-    if (!oldRun || oldRun.status !== "queued" || oldRun.creditClaimAdmission?.fundingMode === "prepaid"
-      || run.status !== "running" || oldRun.taskId !== run.taskId
+    if (!oldRun || oldRun.status !== "queued" || oldRun.prepaidClaim !== null
+      || run.status !== "running" || oldRun.identity.taskId !== run.taskId
       || evidence.allowed !== true || evidence.fallbackUsed !== false || evidence.ruleId !== "authorized-prepaid-v1"
       || evidence.reservationBinding?.taskId !== run.taskId || evidence.reservationBinding?.runId !== run.id
       || evidence.prepaidClaimSequence !== count + 1 || typeof evidence.estimatedCredits !== "number"
@@ -3279,10 +3289,14 @@ export async function mutateDatabaseState(mutator, options = {}) {
           lockWaitMs += Date.now() - lockAttemptStartedAt;
           acquired = true;
           const { result: mutationResult, plan, archiveRows } = prepared;
+          // Periodic discovery can observe an idle snapshot and check again
+          // on its next tick. Changes and authority checks always use CAS.
+          const idlePoll = options.allowIdlePollSnapshot === true && !plan.hasChanges
+            && !prepared.operatorVerification && !prepared.reviewCreditRetirements.length;
           const currentVersion = Number(
             db.prepare("SELECT version FROM state_meta WHERE singleton_id = 1").get()?.version || 0,
           );
-          if (currentVersion !== expectedVersion) {
+          if (currentVersion !== expectedVersion && !idlePoll) {
             const conflict = new Error(
               `StudioOps state changed during ${operationName}; expected version ${expectedVersion}, observed ${currentVersion}.`,
             );
