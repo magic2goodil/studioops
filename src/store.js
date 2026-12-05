@@ -39,6 +39,7 @@ import {
   normalizeTechOpsPolicy,
   normalizeWorkspaceRetention,
   withDefaultProjectStandards,
+  resolveStandardReference,
 } from "./config.js";
 import { activeSelfUpdateLease } from "./self-update-lease.js";
 import {
@@ -58,6 +59,8 @@ import {
   commitOperatorCandidateAdoption,
   mutateScopeDispatchState as mutateScopeDispatchDatabaseState,
   mutateHostedRcAggregate,
+  mutateRuntimeActivationState,
+  readRuntimeActivationOperation,
   readHostedRcAggregate,
   mutateQaRevocationIntentState,
   mutateQaRevocationSettlementState,
@@ -1595,10 +1598,7 @@ function currentStageEvidencePrompt(state, task, role) {
 }
 
 function standardReference(item) {
-  const value = String(item || "").trim();
-  if (!value) return "";
-  if (path.isAbsolute(value) || /^[a-z]+:\/\//i.test(value)) return value;
-  return path.join(process.cwd(), value);
+  return resolveStandardReference(item);
 }
 
 export function normalizeReviewPipeline(value) {
@@ -2084,7 +2084,6 @@ export async function updateProject(projectId, patch = {}) {
 export function adoptDefaultProjectStandardsInState(state, projectId, input = {}) {
   const project = findProject(state, projectId);
   if (!project) throw new Error(`Unknown project: ${projectId}`);
-  const projectBeforePatch = structuredClone(project);
   const previous = normalizeList(project.standards);
   const standards = withDefaultProjectStandards(previous);
   const added = standards.filter((standard) => !previous.includes(standard));
@@ -2092,12 +2091,15 @@ export function adoptDefaultProjectStandardsInState(state, projectId, input = {}
 
   const now = input.now || new Date().toISOString();
   project.standards = standards;
-  invalidateChangedProjectQaAuthorityInState(state, projectBeforePatch, project, now);
+  // Adoption adds requirements for future releases. Frozen packets still fail
+  // current-definition checks, but their manifests, reviews and task history
+  // remain historical evidence; adoption is never a trigger for builder work.
   project.updatedAt = now;
   state.events = state.events || [];
   state.events.push({
     id: nextId(state.events, "event"),
     type: "project_default_standards_adopted",
+    scope: "future_releases",
     projectId: project.id,
     message: `Required StudioOps standards adopted: ${added.join(", ")}`,
     createdAt: now,
@@ -2106,7 +2108,14 @@ export function adoptDefaultProjectStandardsInState(state, projectId, input = {}
 }
 
 export async function adoptDefaultProjectStandards(projectId, input = {}) {
-  return mutateState(async (state) => adoptDefaultProjectStandardsInState(state, projectId, input), {
+  const snapshot = await readStateReadOnly();
+  const project = findProject(snapshot, projectId);
+  if (!project) throw new Error(`Unknown project: ${projectId}`);
+  const preview = adoptDefaultProjectStandardsInState({ projects: [structuredClone(project)], events: [] }, projectId, input);
+  if (!preview.changed) return preview;
+  // The storage boundary also recognizes a raced, byte-identical no-op without
+  // committing metadata or reporting a normal concurrent adopter as a failure.
+  return mutateState((state) => adoptDefaultProjectStandardsInState(state, projectId, input), {
     operationName: "project.adopt_standards",
   });
 }
@@ -6916,9 +6925,15 @@ export async function recordReleaseQualification(input, authority) {
     if (!saved) hostedRcError("evidence_missing");
     const verified = authority.verifyEvidence(saved, coordinates);
     requireHostedRcCandidate(verified, coordinates);
+    assertHostedOwnerQaCurrent(coordinates);
     const qualification = authority.qualify(saved, coordinates);
+    const hostedPacket = coordinates.record?.packets?.at(-1)?.packet;
+    if (hostedPacket) {
+      hostedRcAuthority(authority, "ownerPacket");
+      if (authority.digest(authority.ownerPacket(saved, coordinates)) !== authority.digest(hostedPacket)) hostedRcError("candidate_mismatch");
+    }
     if (coordinates.candidate.qaDecision?.outcome !== "passed"
-      || coordinates.candidate.qaPacket?.packetDigest !== qualification.ownerPacketDigest
+      || (hostedPacket?.packetDigest || coordinates.candidate.qaPacket?.packetDigest) !== qualification.ownerPacketDigest
       || authority.digest(coordinates.candidate.qaDecision) !== qualification.decisionDigest) hostedRcError("owner_decision_missing");
     if (qualification.revocationGeneration !== coordinates.record.generation) hostedRcError("revoked");
     if (qualification.policyDigest !== coordinates.project.hostedRc.activePolicyDigest) hostedRcError("policy_mismatch");
@@ -6934,10 +6949,43 @@ export async function recordReleaseQualification(input, authority) {
     if (existing) return { record: coordinates.record,
       value: { qualification: existing.qualification, digest: existing.digest, idempotent: true } };
     const record = nextHostedRcRecord(coordinates.record);
-    appendHostedRcHistory(record, "qualifications", { digest, qualification, reviewState: hostedRcReviewState(coordinates.reviews),
+    appendHostedRcHistory(record, "qualifications", { digest, qualification,
+      ...(hostedPacket ? { decisionObservation: authority.decisionObservation(coordinates),
+        observation: authority.hostedObservation() } : {}),
+      reviewState: hostedRcReviewState(coordinates.reviews),
       projectPolicyGeneration: coordinates.project.hostedRc.generation });
     appendHostedRcHistory(record, "audit", { type: "release_qualification_recorded.v1", digest, generation: record.generation });
     return { record, value: { qualification, digest, idempotent: false } };
+  });
+}
+/** Read-only public adapter coordinates; no raw SQL or database writer escapes. */
+export async function readHostedQaCoordinates(projectId, candidateId) {
+  const result = await readHostedRcAggregate(projectId, candidateId, true);
+  return { ...result, record: result.candidate?.hostedRc || null };
+}
+
+function assertHostedOwnerQaCurrent({ project, candidate, bundle, tasks, dependencyTasks = [], reviews }) {
+  return assertCurrentOwnerQaPacket({ projects: [project], tasks: [...tasks, ...dependencyTasks], reviews,
+    qaBundles: bundle ? [bundle] : [] }, candidate, bundle);
+}
+
+export async function recordHostedRcOwnerPacket(input, authority) {
+  hostedRcAuthority(authority, "verifyEvidence");
+  hostedRcAuthority(authority, "ownerPacket");
+  return mutateHostedRcAggregate(input, (coordinates) => {
+    const saved = coordinates.record?.evidence.find((e) => e.digest === input.evidenceDigest);
+    if (!saved) hostedRcError("evidence_missing");
+    requireHostedRcCandidate(authority.verifyEvidence(saved, coordinates), coordinates);
+    assertHostedOwnerQaCurrent(coordinates);
+    const packet = authority.ownerPacket(saved, coordinates);
+    const digest = authority.digest(packet);
+    const existing = coordinates.record?.packets?.at(-1);
+    if (existing?.digest === digest) return { record: coordinates.record, value: { packet, idempotent: true } };
+    const record = nextHostedRcRecord(coordinates.record);
+    record.packets ||= [];
+    appendHostedRcHistory(record, "packets", { digest, packet });
+    appendHostedRcHistory(record, "audit", { type: "hosted_owner_packet_recorded.v1", digest, generation: record.generation });
+    return { record, value: { packet, idempotent: false } };
   });
 }
 export async function invalidateReleaseQualification(input, authority) {
@@ -6979,7 +7027,7 @@ export async function listHostedRcEvidence(projectId, candidateId, options = {})
 }
 /** Display/query status only. Production adapters must re-evaluate fresh observations immediately before activation. */
 export async function getCurrentReleaseQualification(projectId, candidateId, options = {}) {
-  const { project, candidate, reviews, queryCount } = await readHostedRcAggregate(projectId, candidateId, true);
+  const { project, candidate, bundle, tasks, dependencyTasks, reviews, queryCount } = await readHostedRcAggregate(projectId, candidateId, true);
   const saved = candidate.hostedRc?.qualifications.at(-1);
   const version = candidate.hostedRc?.version || 0;
   if (!saved) return { qualification: null, reason: "qualification_missing", version, queryCount };
@@ -6991,5 +7039,211 @@ export async function getCurrentReleaseQualification(projectId, candidateId, opt
     || saved.projectPolicyGeneration !== project.hostedRc?.generation) reason = "policy_mismatch";
   else if (JSON.stringify(saved.reviewState) !== JSON.stringify(hostedRcReviewState(reviews))) reason = "review_changed";
   else if (Date.parse(q.expiresAt) <= (options.nowMs ?? Date.now())) reason = "evidence_stale";
+  if (reason === "qualified") {
+    try { assertHostedOwnerQaCurrent({ project, candidate, bundle, tasks, dependencyTasks, reviews }); }
+    catch { reason = "owner_packet_changed"; }
+  }
   return { qualification: reason === "qualified" ? q : null, historicalDigest: saved.digest, reason, version, queryCount };
+}
+
+function runtimeActivationError(code) { const error = new Error(`Hosted runtime activation blocked: ${code}`); error.code = code; throw error; }
+function assertRuntimeIdle(coordinates) {
+  if (coordinates.activeRuns.length) runtimeActivationError("active_workers");
+  for (const field of ["promotionAttemptClaims", "qaIntegrationAttemptClaims"]) {
+    if (Object.values(coordinates.meta[field] || {}).some((c) => c?.status === "active" && Date.parse(c.expiresAt) > Date.now())) {
+      runtimeActivationError("active_workflow_claim");
+    }
+  }
+}
+function runtimeLease(coordinates, input, operation) {
+  if (input.action !== "finish") assertRuntimeIdle(coordinates);
+  const current = coordinates.meta.selfUpdateLease;
+  const active = current && Date.parse(current.expiresAt) > Date.now();
+  const expectedId = operation?.leaseId || input.leaseId;
+  if (input.action === "recover" && (!current || current.id !== expectedId)) runtimeActivationError("maintenance_lease_mismatch");
+  if (input.action === "recover" && current && String(current.ownerPid) !== String(process.pid)) {
+    try { process.kill(Number(current.ownerPid), 0); runtimeActivationError("maintenance_owner_active"); }
+    catch (error) { if (error.code !== "ESRCH") throw error; }
+  } else if (active) {
+    if (current.id !== expectedId || String(current.ownerPid) !== String(process.pid)) runtimeActivationError("maintenance_lease_mismatch");
+    return current;
+  }
+  if (input.action === "commit" || input.action === "finish") runtimeActivationError("maintenance_lease_expired");
+  const now = Date.now();
+  const lease = { id: `runtime_${randomUUID()}`, ownerPid: String(process.pid), startedAt: new Date(now).toISOString(),
+    expiresAt: operation?.orchestration ? "9999-12-31T23:59:59.999Z" : new Date(now + 10 * 60 * 1000).toISOString(), reason: "qualified runtime cutover" };
+  coordinates.meta.selfUpdateLease = lease;
+  if (operation) operation.ownsLease = true;
+  return lease;
+}
+function assertRuntimeAdmission(coordinates, admission, target) {
+  if (typeof admission?.assertCurrent !== "function") runtimeActivationError("authority_required");
+  assertHostedOwnerQaCurrent(coordinates);
+  const q = admission.assertCurrent(coordinates);
+  const saved = coordinates.record?.qualifications.at(-1)?.qualification;
+  if (!saved || saved.evidenceDigest !== q.evidenceDigest || saved.inputsDigest !== q.inputsDigest
+    || saved.ownerPacketDigest !== q.ownerPacketDigest || saved.decisionDigest !== q.decisionDigest
+    || saved.revocationGeneration !== q.revocationGeneration) runtimeActivationError("qualification_missing");
+  if (q.binding.projectId !== target.projectId || q.binding.repository !== target.repository
+    || q.binding.sourceSha !== target.sourceSha || q.binding.integrationSha !== target.sourceSha
+    || q.binding.artifactDigest !== target.artifactDigest || q.binding.provenanceDigest !== target.provenanceDigest) runtimeActivationError("artifact_mismatch");
+  return q;
+}
+
+/** Executable runtime adapter port; authority is never accepted from request JSON. */
+export async function prepareRuntimeActivationRecord(input, admission, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const qualification = assertRuntimeAdmission(coordinates, admission, input.target);
+    const operations = coordinates.meta.runtimeActivationOperations ||= {};
+    if (Object.values(operations).some((op) => op.target.runtimeRoot === input.target.runtimeRoot
+      && ["prepared", "activated"].includes(op.status))) runtimeActivationError("recovery_required");
+    if (Object.keys(operations).length >= 128) runtimeActivationError("history_limit");
+    const lease = runtimeLease(coordinates, input);
+    if (input.orchestration) lease.expiresAt = "9999-12-31T23:59:59.999Z";
+    const targetDatabase = input.targetDatabase || DATABASE_FILE;
+    if (targetDatabase !== DATABASE_FILE) {
+      const databases = (input.maintenanceRoots || []).map((root) => path.join(path.resolve(root), "data", "mission-control.sqlite3"));
+      if (!input.leaseId || lease.id !== input.leaseId || !databases.includes(DATABASE_FILE) || !databases.includes(targetDatabase)) {
+        runtimeActivationError("authority_root_changed");
+      }
+    }
+    const operation = { schemaVersion: "studioops.runtime-activation.v1", id: input.id, projectId: input.projectId,
+      candidateId: input.candidateId, target: structuredClone(input.target), releasePath: input.releasePath,
+      previous: structuredClone(input.previous), qualification, contractDigest: admission.contractDigest,
+      maintenanceRoots: structuredClone(input.maintenanceRoots || []),
+      authorityDatabase: DATABASE_FILE,
+      targetDatabase,
+      orchestration: input.orchestration || null,
+      status: "prepared", leaseId: lease.id, initialLeaseId: lease.id, ownsLease: lease.id !== input.leaseId, preparedAt: new Date().toISOString() };
+    operation.bindingDigest = createHash("sha256").update(JSON.stringify(operation)).digest("hex");
+    filesystem.prepare(structuredClone(operation), () => assertRuntimeAdmission(coordinates, admission, operation.target));
+    operations[operation.id] = operation;
+    return { value: structuredClone(operation) };
+  });
+}
+
+export async function getRuntimeActivationOperation(id) { return readRuntimeActivationOperation(id); }
+
+/** Only a qualified, recorded exact operation can reach the synchronous rename.
+ * Runtime supplies a fixed filesystem adapter, never a submitted shell callback.
+ */
+export async function commitRuntimeActivationRecord(input, admission, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation || operation.status !== "prepared") runtimeActivationError("recovery_required");
+    runtimeLease(coordinates, { action: "commit" }, operation);
+    const qualification = assertRuntimeAdmission(coordinates, admission, operation.target);
+    if (operation.contractDigest !== admission.contractDigest || operation.qualification.inputsDigest !== qualification.inputsDigest
+      || operation.qualification.evidenceDigest !== qualification.evidenceDigest) runtimeActivationError("qualification_changed");
+    operation.activationQualification = qualification;
+    operation.activationObservation = admission.authority.hostedObservation();
+    const undo = filesystem.activate(structuredClone(operation), () => {
+      runtimeLease(coordinates, { action: "commit" }, operation);
+      assertRuntimeAdmission(coordinates, admission, operation.target);
+    });
+    operation.status = "activated";
+    operation.activatedAt = new Date().toISOString();
+    return { value: structuredClone(operation), undo };
+  });
+}
+
+export async function recoverRuntimeActivationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation || !["prepared", "activated", "recovered", "completed", "rolled_back"].includes(operation.status)) runtimeActivationError("recovery_not_permitted");
+    filesystem.assertRecoverable(structuredClone(operation));
+    const lease = runtimeLease(coordinates, { action: "recover" }, operation);
+    if (operation.leaseId !== lease.id) {
+      operation.previousLeaseIds = [...new Set([...(operation.previousLeaseIds || []), operation.leaseId])];
+      if (operation.previousLeaseIds.length > 16) runtimeActivationError("history_limit");
+      operation.previousLeaseId = operation.leaseId;
+      operation.recoveryLease = structuredClone(lease);
+    }
+    operation.leaseId = lease.id;
+    filesystem.recover(structuredClone(operation));
+    operation.status = "recovered";
+    operation.recoveredAt = new Date().toISOString();
+    // The caller resumes the previous workers before completing the operation.
+    return { value: structuredClone(operation) };
+  });
+}
+
+export async function confirmRuntimeActivationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation || !["activated", "recovered"].includes(operation.status)) runtimeActivationError("recovery_not_permitted");
+    runtimeLease(coordinates, { action: "commit" }, operation);
+    filesystem.confirm(structuredClone(operation));
+    return { value: structuredClone(operation) };
+  });
+}
+
+export async function finishRuntimeActivationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation || !["activated", "recovered"].includes(operation.status)) runtimeActivationError("recovery_not_permitted");
+    runtimeLease(coordinates, { action: "finish" }, operation);
+    filesystem.finish(structuredClone(operation));
+    operation.status = operation.status === "activated" ? "completed" : "rolled_back";
+    operation.finishedAt = new Date().toISOString();
+    return { value: structuredClone(operation) };
+  });
+}
+
+export async function settleRuntimeActivationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation || !["completed", "rolled_back"].includes(operation.status)) runtimeActivationError("recovery_not_permitted");
+    operation.settledAt = new Date().toISOString();
+    filesystem.settle(structuredClone(operation));
+    if (operation.ownsLease && !operation.orchestration && coordinates.meta.selfUpdateLease?.id === operation.leaseId) delete coordinates.meta.selfUpdateLease;
+    return { value: structuredClone(operation) };
+  });
+}
+
+/** Journal-only orchestration transitions share the runtime operation fence. */
+export async function runtimeOrchestrationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation?.orchestration || operation.settledAt) runtimeActivationError("recovery_not_permitted");
+    const lease = runtimeLease(coordinates, { action: input.recover ? "recover" : "commit" }, operation);
+    if (operation.leaseId !== lease.id) {
+      operation.previousLeaseIds = [...new Set([...(operation.previousLeaseIds || []), operation.leaseId])];
+      if (operation.previousLeaseIds.length > 16) runtimeActivationError("history_limit");
+      operation.previousLeaseId = operation.leaseId; operation.recoveryLease = structuredClone(lease);
+    }
+    operation.leaseId = lease.id;
+    filesystem(structuredClone(operation));
+    return { value: structuredClone(operation) };
+  });
+}
+
+/** Terminal orchestration cleanup cannot regain activation or rollback authority. */
+export async function closeRuntimeOrchestrationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation?.orchestration || !operation.settledAt || operation.closedAt) runtimeActivationError("recovery_not_permitted");
+    const lease = coordinates.meta.selfUpdateLease;
+    if (lease) {
+      if (lease.id !== operation.leaseId) runtimeActivationError("maintenance_lease_mismatch");
+      if (String(lease.ownerPid) !== String(process.pid)) {
+        try { process.kill(Number(lease.ownerPid), 0); runtimeActivationError("maintenance_owner_active"); }
+        catch (error) { if (error.code !== "ESRCH") throw error; }
+      }
+    }
+    operation.closedAt = new Date().toISOString();
+    filesystem(structuredClone(operation));
+    if (lease) delete coordinates.meta.selfUpdateLease;
+    return { value: structuredClone(operation) };
+  });
+}
+
+/** Only seals already-committed cleanup; it never acquires a recovery lease. */
+export async function sealRuntimeOrchestrationRecord(input, filesystem) {
+  return mutateRuntimeActivationState(input, (coordinates) => {
+    const operation = coordinates.meta.runtimeActivationOperations?.[input.id];
+    if (!operation?.orchestration || !operation.settledAt || !operation.closedAt) runtimeActivationError("recovery_not_permitted");
+    filesystem(structuredClone(operation));
+    return { value: structuredClone(operation) };
+  });
 }

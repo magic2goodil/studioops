@@ -11,12 +11,12 @@ import {
   realpath,
   rename,
   rm,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { defaultStudioOpsRuntimeRoot } from "./runtime-paths.js";
+import { activateQualifiedRuntime, recoverQualifiedRuntime, finishRuntimeActivation, pruneQualifiedRuntime } from "./runtime-activation.js";
 
 const execFileAsync = promisify(execFile);
 const RUNTIME_ITEMS = [
@@ -24,6 +24,7 @@ const RUNTIME_ITEMS = [
   "public",
   "scripts",
   "deploy",
+  "standards",
   "package.json",
   "package-lock.json",
   "plugins/studioops/.codex-plugin/plugin.json",
@@ -399,54 +400,31 @@ async function copyWithRetry(source, destination, attempts = 5) {
   }
 }
 
-async function swapCurrentLink(runtimeRoot, releasePath) {
-  const currentPath = path.join(runtimeRoot, "current");
-  const nextPath = path.join(runtimeRoot, `.current-${process.pid}-${Date.now()}`);
-  await symlink(releasePath, nextPath, "dir");
-  await rename(nextPath, currentPath).catch(async (error) => {
-    if (error?.code !== "EEXIST" && error?.code !== "ENOTEMPTY") throw error;
-    await rm(currentPath, { force: true, recursive: true });
-    await rename(nextPath, currentPath);
-  });
-}
-
-async function pruneOldReleases(runtimeRoot, currentRelease, keep = 3) {
-  const releasesRoot = path.join(runtimeRoot, "releases");
-  const entries = await readdir(releasesRoot, { withFileTypes: true });
-  const releases = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort().reverse();
-  const keepNames = new Set([path.basename(currentRelease), ...releases.slice(0, keep)]);
-  for (const name of releases) {
-    if (!keepNames.has(name)) await rm(path.join(releasesRoot, name), { recursive: true, force: true });
-  }
-}
-
 export function defaultRuntimeRoot() {
   return defaultStudioOpsRuntimeRoot();
 }
 
 export async function activateRuntime(runtime, input = {}) {
-  await swapCurrentLink(runtime.runtimeRoot, runtime.releasePath);
-  if (input.prune !== false) {
-    await pruneOldReleases(runtime.runtimeRoot, runtime.releasePath, Number(input.keepReleases || 3));
-  }
+  const activation = await activateQualifiedRuntime(runtime, input);
+  if (input.deferCompletion !== true) await finishRuntimeActivation(runtime);
+  const retention = input.prune !== false ? await pruneQualifiedRuntime(runtime, input) : { status: "skipped" };
   return {
     ...runtime,
-    currentPath: path.join(runtime.runtimeRoot, "current"),
-    currentTarget: await readlink(path.join(runtime.runtimeRoot, "current")),
+    activation,
+    retention,
+    runtimeRoot: activation.runtimeRoot,
+    releasePath: activation.currentTarget,
+    currentPath: path.join(activation.runtimeRoot, "current"),
+    currentTarget: activation.currentTarget,
   };
 }
 
 export async function restoreRuntimeCurrent(runtime) {
-  const currentPath = path.join(runtime.runtimeRoot, "current");
-  if (runtime.previousCurrentTarget) {
-    await swapCurrentLink(runtime.runtimeRoot, runtime.previousCurrentTarget);
-  } else {
-    await rm(currentPath, { force: true });
-  }
+  return recoverQualifiedRuntime(runtime);
 }
 
 export async function pruneRuntimeReleases(runtime, input = {}) {
-  await pruneOldReleases(runtime.runtimeRoot, runtime.releasePath, Number(input.keepReleases || 3));
+  return pruneQualifiedRuntime(runtime, input);
 }
 
 export async function deployRuntime(input = {}) {

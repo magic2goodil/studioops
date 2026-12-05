@@ -302,8 +302,16 @@ evidence/receipt/audit history to existing JSON aggregates. Absence means versio
 zero with no authority. Old manifests, local preview/check evidence, task states
 and historical approvals retain their original meaning. No table, database,
 queue or cache is added. Point reads use existing primary keys; candidate writes
-read only state-meta, project, candidate and bounded exact source reviews (at
-most four SELECTs). BEGIN IMMEDIATE plus expectedVersion fences writes; rejected
+read only state-meta, project, candidate, the exact QA bundle, bounded exact
+source/review rows and at most 128 direct dependency definitions. A normal
+qualification write uses 7 SELECTs (8 with external dependencies); its complete
+read uses 6 SELECTs (7 with dependencies). The canonical current owner-packet verifier
+checks these rows at qualification/admission and the native activation fence.
+Retained historical packets/receipts remain diagnostic data, while verified
+predecessor recovery does not require a newly current project policy. Existing
+release-handoff settlement uses the canonical reconciliation verifier; that
+separate admission cannot record new qualification or pass the independent
+current-owner runtime fence. BEGIN IMMEDIATE plus expectedVersion fences writes; rejected
 or duplicate operations do not advance aggregate versions. Retry duplicates
 with the current version; stale versions fail. Histories are append-only through
 the facade, bounded to 128 entries per list and 16 MiB total. Capacity exhaustion

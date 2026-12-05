@@ -1,11 +1,13 @@
 import { backup, DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   access,
   chmod,
   copyFile,
   cp,
   mkdir,
+  lstat,
   readFile,
   readdir,
   rm,
@@ -81,6 +83,79 @@ function currentLease(meta, nowMs = Date.now()) {
   return lease && Number.isFinite(expiresAt) && expiresAt > nowMs ? lease : null;
 }
 
+function assertIdleClaims(meta) {
+  for (const field of ["promotionAttemptClaims", "qaIntegrationAttemptClaims"]) {
+    if (Object.values(meta[field] || {}).some((claim) => claim?.status === "active" && Date.parse(claim.expiresAt) > Date.now())) {
+      throw new Error("StudioOps maintenance is blocked by an active QA or promotion claim.");
+    }
+  }
+}
+
+/** Keep every additional state root fenced through the synchronous final rename.
+ * The authority database is already held by workflow-state and must not be reopened.
+ */
+export function withStudioOpsMaintenanceFences(roots, leaseId, authorityDatabase, callback, transition = null) {
+  const opened = [];
+  try {
+    for (const root of [...new Set(roots.map((r) => path.resolve(r)))].sort()) {
+      const file = path.join(root, "data", DATABASE_NAME);
+      if (file === authorityDatabase || !existsSync(file)) continue;
+      const db = new DatabaseSync(file);
+      const held = { db, begun: false };
+      opened.push(held);
+      db.exec("PRAGMA busy_timeout = 1000");
+      db.exec("PRAGMA foreign_keys = ON");
+      db.exec("BEGIN IMMEDIATE");
+      held.begun = true;
+      if (transition?.releaseLease && transition.operation.closedAt) {
+        const meta = JSON.parse(db.prepare("SELECT payload FROM state_meta WHERE singleton_id = 1").get()?.payload || "{}");
+        const operation = meta.runtimeActivationOperations?.[transition.operation.id];
+        if (!operation?.settledAt || operation.bindingDigest !== transition.operation.bindingDigest) throw new Error("Terminal migration record changed.");
+        const lease = meta.selfUpdateLease;
+        if (lease) {
+          if (![leaseId, transition.previousLeaseId, ...(transition.operation.previousLeaseIds || [])].includes(lease.id)) throw new Error("Runtime maintenance lease changed.");
+          if (String(lease.ownerPid) !== String(process.pid)) {
+            try { process.kill(Number(lease.ownerPid), 0); throw new Error("Runtime maintenance owner remains active."); }
+            catch (error) { if (error.code !== "ESRCH") throw error; }
+          }
+          delete meta.selfUpdateLease;
+        }
+        operation.closedAt = transition.operation.closedAt;
+        db.prepare("UPDATE state_meta SET payload = ?, version = version + 1 WHERE singleton_id = 1").run(JSON.stringify(meta));
+        continue;
+      }
+      if (db.prepare("SELECT id FROM runs WHERE status = 'running' LIMIT 1").get()) throw new Error("Active workers prevent runtime cutover.");
+      const meta = JSON.parse(db.prepare("SELECT payload FROM state_meta WHERE singleton_id = 1").get()?.payload || "{}");
+      let lease = currentLease(meta);
+      if (transition?.recoveryLease && [transition.previousLeaseId, ...(transition.operation.previousLeaseIds || [])].includes(meta.selfUpdateLease?.id)
+        && transition.recoveryLease.id === leaseId && String(transition.recoveryLease.ownerPid) === String(process.pid)
+        && Date.parse(transition.recoveryLease.expiresAt) > Date.now()) {
+        if (String(meta.selfUpdateLease.ownerPid) !== String(process.pid)) {
+          try { process.kill(Number(meta.selfUpdateLease.ownerPid), 0); throw new Error("Migrated maintenance owner remains active."); }
+          catch (error) { if (error.code !== "ESRCH") throw error; }
+        }
+        meta.selfUpdateLease = transition.recoveryLease;
+        lease = meta.selfUpdateLease;
+      }
+      if (!lease || lease.id !== leaseId || String(lease.ownerPid) !== String(process.pid)) throw new Error("Runtime maintenance lease changed or expired.");
+      assertIdleClaims(meta);
+      if (transition) {
+        const operation = meta.runtimeActivationOperations?.[transition.operation.id];
+        if (!operation || operation.bindingDigest !== transition.operation.bindingDigest) throw new Error("Migrated runtime operation does not match its source.");
+        operation.status = transition.status;
+        if (transition.operation.settledAt) operation.settledAt = transition.operation.settledAt;
+        if (transition.releaseLease && meta.selfUpdateLease?.id === leaseId) delete meta.selfUpdateLease;
+        db.prepare("UPDATE state_meta SET payload = ?, version = version + 1 WHERE singleton_id = 1").run(JSON.stringify(meta));
+      }
+    }
+    const result = callback();
+    if (transition) for (const held of opened) { held.db.exec("COMMIT"); held.begun = false; }
+    return result;
+  } finally {
+    for (const { db, begun } of opened.reverse()) { try { if (begun) db.exec("ROLLBACK"); } finally { db.close(); } }
+  }
+}
+
 export async function acquireStudioOpsMaintenanceLease(workingRoot, input = {}) {
   const root = path.resolve(workingRoot);
   const databasePath = path.join(root, "data", DATABASE_NAME);
@@ -102,6 +177,10 @@ export async function acquireStudioOpsMaintenanceLease(workingRoot, input = {}) 
       return null;
     }
     const meta = JSON.parse(row.payload || "{}");
+    assertIdleClaims(meta);
+    if (Object.values(meta.runtimeActivationOperations || {}).some((op) => op.orchestration && !op.closedAt)) {
+      throw new Error("Exact runtime operation recovery is required before acquiring maintenance.");
+    }
     const activeLease = currentLease(meta, input.nowMs);
     if (activeLease) {
       throw new Error(`StudioOps maintenance is already in progress until ${activeLease.expiresAt}.`);
@@ -148,6 +227,9 @@ export async function releaseStudioOpsMaintenanceLease(workingRoot, leaseId) {
     if (meta.selfUpdateLease?.id !== leaseId) {
       db.exec("COMMIT");
       return false;
+    }
+    if (Object.values(meta.runtimeActivationOperations || {}).some((op) => op.orchestration && !op.closedAt)) {
+      throw new Error("Unsettled runtime orchestration retains maintenance.");
     }
     delete meta.selfUpdateLease;
     const now = new Date().toISOString();
@@ -320,6 +402,16 @@ export async function migrateLocalStudioOpsState(input) {
   await mkdir(targetRoot, { recursive: true, mode: 0o700 });
   await chmod(targetRoot, 0o700).catch(() => {});
   const copiedConfigPath = await copyConfig(sourceRoot, targetRoot);
+  const trustPath = path.join(sourceRoot, "hosted-qa-trust.json");
+  if (await exists(trustPath)) {
+    const trustStat = await lstat(trustPath);
+    if (!trustStat.isFile() || trustStat.isSymbolicLink() || trustStat.nlink !== 1
+      || trustStat.uid !== process.getuid?.() || (trustStat.mode & 0o777) !== 0o600 || trustStat.size > 65536) {
+      throw new Error("Hosted QA machine trust cannot be migrated from an untrusted file.");
+    }
+    await copyFile(trustPath, path.join(targetRoot, "hosted-qa-trust.json"));
+    await chmod(path.join(targetRoot, "hosted-qa-trust.json"), 0o600);
+  }
   await copyDataExceptDatabase(sourceRoot, targetRoot);
 
   let backupPath = "";
@@ -335,7 +427,15 @@ export async function migrateLocalStudioOpsState(input) {
       db.close();
     }
     await chmod(backupPath, 0o600);
+    const verifiedBackup = openReadOnlyDatabase(backupPath);
+    try {
+      if (verifiedBackup.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw new Error("Migration backup verification failed.");
+    } finally { verifiedBackup.close(); }
     await copyFile(backupPath, targetDatabase);
+    const verifiedCopy = openReadOnlyDatabase(targetDatabase);
+    try {
+      if (verifiedCopy.prepare("PRAGMA quick_check").get()?.quick_check !== "ok") throw new Error("Restored migration database verification failed.");
+    } finally { verifiedCopy.close(); }
     await chmod(targetDatabase, 0o600);
     await rm(`${targetDatabase}-wal`, { force: true });
     await rm(`${targetDatabase}-shm`, { force: true });

@@ -11,6 +11,7 @@ import {
   migrateLegacyStudioOpsHome,
   migrateLocalStudioOpsState,
   releaseStudioOpsMaintenanceLease,
+  withStudioOpsMaintenanceFences,
 } from "../src/local-state-migration.js";
 
 async function createLegacyRoot(root) {
@@ -122,6 +123,26 @@ test("local state migration refuses active runs and preserves state securely onc
   }
 });
 
+test("an existing local installation preserves project configuration and database bytes", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "studioops-existing-local-"));
+  try {
+    const database = await createLegacyRoot(root);
+    const configFile = path.join(root, "mission-control.config.md");
+    const config = { defaults: { standards: ["docs/ORIGINAL.md"] },
+      projects: ["project-alpha", "project-beta", "project-gamma"].map((key) => ({ key,
+        standards: [`docs/${key}.md`], promotion: { enabled: false },
+        reviewPolicy: { trustLeadApprovals: false }, safetyRules: ["Original project policy"] })) };
+    const text = "```json mission-control-config\n" + JSON.stringify(config) + "\n```\n";
+    await writeFile(configFile, text);
+    const databaseBefore = await readFile(database);
+    const result = await migrateLocalStudioOpsState({ sourceRoot: root, targetRoot: root,
+      credentialsRoot: path.join(root, "credentials") });
+    assert.equal(result.status, "already_local");
+    assert.equal(await readFile(configFile, "utf8"), text);
+    assert.deepEqual(await readFile(database), databaseBefore);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
 test("local state migration refuses to overwrite an existing target database", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "studioops-local-migration-existing-"));
   const sourceRoot = path.join(root, "legacy");
@@ -193,4 +214,27 @@ test("legacy operational workspaces move under the StudioOps home without overwr
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("installer maintenance rejects active claims and rechecks expiry at final cutover", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "runtime-fence-"));
+  try {
+    const databasePath = await createLegacyRoot(root);
+    const db = new DatabaseSync(databasePath);
+    db.prepare("UPDATE runs SET status = 'completed'").run();
+    const meta = { qaIntegrationAttemptClaims: { project_1: { status: "active", expiresAt: new Date(Date.now() + 60000).toISOString() } } };
+    db.prepare("UPDATE state_meta SET payload = ?").run(JSON.stringify(meta));
+    await assert.rejects(acquireStudioOpsMaintenanceLease(root), /active QA or promotion claim/);
+    delete meta.qaIntegrationAttemptClaims;
+    db.prepare("UPDATE state_meta SET payload = ?").run(JSON.stringify(meta));
+    const { lease } = await acquireStudioOpsMaintenanceLease(root, { id: "fixture_cutover" });
+    let effects = 0;
+    withStudioOpsMaintenanceFences([root], lease.id, "", () => { effects += 1; });
+    assert.equal(effects, 1);
+    meta.selfUpdateLease = { ...lease, expiresAt: new Date(Date.now() - 1).toISOString() };
+    db.prepare("UPDATE state_meta SET payload = ?").run(JSON.stringify(meta));
+    assert.throws(() => withStudioOpsMaintenanceFences([root], lease.id, "", () => { effects += 1; }), /lease changed or expired/);
+    assert.equal(effects, 1);
+    db.close();
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
