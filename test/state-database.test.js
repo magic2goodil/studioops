@@ -4212,10 +4212,20 @@ test("hosted RC persistence fences writes, preserves legacy history, survives re
         integration:{branch:'qa/fixture',sha:'c'.repeat(40)},checks:[{id:'check_1',kind:'local-validation',name:'fixture',outcome:'passed',subjectSha:'c'.repeat(40),evidenceDigest:f.digest('check')}],
         preview:{url:'http://127.0.0.1:4174/',status:'healthy',commitSha:'c'.repeat(40),verifiedAt:'2026-09-06T01:30:00.000Z',attestation:{kind:'header',key:'commit',observedSha:'c'.repeat(40)}},
         assembly:{mode:'atomic',requestedTaskIds:['task_1'],includedTaskIds:['task_1'],excludedTaskIds:[]}}});
-      // Hermetic fixture for an already-frozen and owner-decided candidate. No product raw SQL adapter.
-      candidate.qaPacket={packetDigest:f.context.ownerPacketDigest};
-      candidate.qaDecision={outcome:'passed',candidateId:candidate.id,ownerQaPacketDigest:f.context.ownerPacketDigest};
+      const { buildOwnerQaPacket } = await import(${JSON.stringify(pathToFileURL(path.join(process.cwd(), 'src/owner-qa-packet.js')).href)});
+      const state = await store.readStateReadOnly();
+      const task = state.tasks.find(t=>t.id==='task_1');
+      const bundle = {id:candidate.qaBundleId,projectId:candidate.projectId,candidateId:candidate.id,
+        manifestDigest:candidate.manifestDigest,integrationBranch:candidate.manifest.integration.branch,
+        integrationCommit:candidate.manifest.integration.sha,previewUrl:candidate.manifest.preview.url,status:'ready',
+        tasks:[{id:task.id,title:task.title,prUrl:task.prUrl||'',branchName:task.branchName||'',acceptanceCriteria:task.acceptanceCriteria||[]}]};
+      candidate.qaPacket=buildOwnerQaPacket(state,candidate,{bundle,generatedAt:candidate.createdAt});
+      bundle.qaPacket=candidate.qaPacket;bundle.packetDigest=candidate.qaPacket.packetDigest;
+      candidate.qaDecision={outcome:'passed',candidateId:candidate.id,ownerQaPacketDigest:candidate.qaPacket.packetDigest};
+      f.context.ownerPacketDigest=candidate.qaPacket.packetDigest;
       const db = new DatabaseSync(DATABASE_FILE);
+      db.prepare('INSERT INTO qa_bundles(id,sequence,project_id,status,integration_commit,payload) VALUES (?,?,?,?,?,?)')
+        .run(bundle.id,1,bundle.projectId,bundle.status,bundle.integrationCommit,JSON.stringify(bundle));
       db.prepare('INSERT INTO candidates(id,sequence,project_id,status,manifest_digest,payload) VALUES (?,?,?,?,?,?)')
         .run(candidate.id,1,candidate.projectId,candidate.status,candidate.manifestDigest,JSON.stringify(candidate));
       for (const [i,r] of reviews.entries()) db.prepare('INSERT INTO reviews(id,sequence,task_id,outcome,payload) VALUES (?,?,?,?,?)').run(r.id,i,'task_1','approved',JSON.stringify(r));
@@ -4233,7 +4243,7 @@ test("hosted RC persistence fences writes, preserves legacy history, survives re
       assert.equal(policyAgain.idempotent,true); assert.equal(policyAgain.version,1);
       const append={projectId:'project_1',candidateId:'candidate_1',expectedVersion:0,...f.input};
       const admitted=await store.appendHostedRcEvidence(append,authority);
-      assert.equal(admitted.queryCount,4); assert.equal(admitted.version,1);
+      assert.equal(admitted.queryCount,7); assert.equal(admitted.version,1);
       await assert.rejects(store.appendHostedRcEvidence(append,authority),{code:'state_conflict'});
       const duplicate=await store.appendHostedRcEvidence({...append,expectedVersion:1},authority);
       assert.equal(duplicate.idempotent,true); assert.equal(duplicate.version,1);
@@ -4248,7 +4258,7 @@ test("hosted RC persistence fences writes, preserves legacy history, survives re
       const readStart=performance.now();
       const view=await store.getCurrentReleaseQualification('project_1','candidate_1',{nowMs:Date.parse(f.context.now)});
       const qualificationReadMs=performance.now()-readStart;
-      assert.equal(view.reason,'qualified'); assert.equal(view.queryCount,3);
+      assert.equal(view.reason,'qualified'); assert.equal(view.queryCount,6);
       const list=await store.listHostedRcEvidence('project_1','candidate_1',{limit:1});
       assert.equal(list.items.length,1); assert.equal(list.items[0].evidence,undefined); assert.equal(list.nextOffset,null);
       await assert.rejects(store.listHostedRcEvidence('project_1','candidate_1',{limit:51}),{code:'evidence_malformed'});
@@ -4268,7 +4278,7 @@ test("hosted RC persistence fences writes, preserves legacy history, survives re
       assert.ok(page.items.every(item=>!('evidence' in item)));
       console.log(JSON.stringify({envelopeBytes:Buffer.byteLength(JSON.stringify(f.input.evidence)),writeQueryCount:q.queryCount,readQueryCount:view.queryCount,qualificationWriteMs,qualificationReadMs,summaryPageMs,summaryCount:page.items.length}));
     `);
-    assert.match(stdout, /"writeQueryCount":4/);
+    assert.match(stdout, /"writeQueryCount":7/);
     t.diagnostic(stdout.trim());
     const restarted = await runStoreScript(root, `${common}
       const current=await store.getCurrentReleaseQualification('project_1','candidate_1',{nowMs:Date.parse(f.context.now)});

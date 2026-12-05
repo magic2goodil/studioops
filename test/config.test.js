@@ -19,8 +19,37 @@ import {
   writeConfig,
 } from "../src/config.js";
 import { createHermeticTestEnvironment } from "../scripts/test-environment.js";
+import { HOSTED_RC_STANDARD, MODULAR_ARCHITECTURE_STANDARD, resolveStandardReference } from "../src/config.js";
 
 const execFileAsync = promisify(execFile);
+
+test("new projects receive hosted defaults while existing config policies remain unchanged", () => {
+  const custom = ["/private/custom/standard.md", "docs/PROJECT_POLICY.md", "https://example.invalid/policy"];
+  const config = normalizeConfig({ defaults: { standards: custom } });
+  assert.deepEqual(config.defaults.standards, custom);
+  assert.deepEqual(normalizeConfig(config), config);
+  const project = projectFromConfig({ key: "example", standards: custom }, config.defaults);
+  assert.deepEqual(project.standards, [MODULAR_ARCHITECTURE_STANDARD, HOSTED_RC_STANDARD, ...custom]);
+  assert.equal(resolveStandardReference(custom[0]), custom[0]);
+  assert.equal(resolveStandardReference(custom[2]), custom[2]);
+});
+
+test("loading and round-tripping existing project configuration does not adopt hosted settings", () => {
+  const projects = ["project-alpha", "project-beta", "project-gamma"].map((key) => ({
+    key, standards: [`docs/${key}-policy.md`], reviewPolicy: { trustLeadApprovals: false },
+    promotion: { enabled: false }, qaIntegration: { enabled: false },
+    safetyRules: ["Preserve existing project identity, data and release authority."],
+  }));
+  const input = { defaults: { standards: ["docs/EXISTING_DEFAULT.md"] }, projects };
+  const before = structuredClone(input);
+  const loaded = normalizeConfig(input);
+  assert.deepEqual(input, before, "loading must not mutate the input");
+  assert.deepEqual(loaded.projects, before.projects);
+  assert.deepEqual(loaded.defaults.standards, before.defaults.standards);
+  assert.deepEqual(extractConfigJson(renderConfigMarkdown(loaded)).projects, before.projects);
+  assert.equal(Object.hasOwn(normalizeConfig({ defaults: {} }).defaults, "standards"), false,
+    "absence is preserved rather than silently installing policy");
+});
 
 test("runner output guard defaults are finite and configurable", () => {
   assert.deepEqual(normalizeRunOutputGuard(), {

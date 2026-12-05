@@ -23,7 +23,7 @@ npm run setup
 npm run install-agents
 ```
 
-The installer publishes a stable runtime under `~/.codex/studioops/runtime`, creates a clean `main` checkout under `~/.codex/studioops/source` for self-updates, and stores persistent config, SQLite state, and logs under `~/.codex/studioops/control-plane`. Run, QA, and promotion workspaces also live under `~/.codex/studioops`. This keeps operational writes out of `Documents`, Desktop, iCloud Drive, and other synchronized folders. Re-running the installer atomically updates the runtime and restarts all workers. The installer prefers an available supported even-numbered Node.js LTS runtime; `STUDIOOPS_NODE_PATH` and the legacy `MISSION_CONTROL_NODE_PATH` remain explicit overrides.
+The installer publishes a stable runtime under `~/.codex/studioops/runtime`, creates a clean `main` checkout under `~/.codex/studioops/source` for self-updates, and stores persistent config, SQLite state, and logs under `~/.codex/studioops/control-plane`. Run, QA, and promotion workspaces also live under `~/.codex/studioops`. This keeps operational writes out of `Documents`, Desktop, iCloud Drive, and other synchronized folders. Re-running the installer requires current hosted qualification before it stops workers or migrates state, and rechecks it immediately before the runtime swap. The installer selects a supported Node.js runtime; invoke the installer with that exact executable so its measured runtime matches the worker runtime. `STUDIOOPS_NODE_PATH` and the legacy `MISSION_CONTROL_NODE_PATH` remain explicit selectors, never qualification overrides.
 
 Existing installations from the project rename are migrated from the retired `codex-mission-control` source remote to `studioops` only when the checkout is clean, on `main`, and fast-forwardable. The installer refuses dirty, divergent, detached, or unrelated source checkouts instead of rewriting them.
 
@@ -296,7 +296,7 @@ Do not relocate an active database by copying its live SQLite files. The install
 - `~/.codex/studioops/control-plane/data/backups/pre-local-root-migration-*.sqlite3`, mode `0600`
 - `~/.codex/studioops/control-plane/data/mission-control.sqlite3`, mode `0600`
 
-It also copies configuration and attachments under `~/.codex/studioops/control-plane`, migrates GitHub App credentials to `~/.codex/studioops/credentials/github-apps`, applies owner-only directory permissions, and then installs the new agent definitions. If migration or installation fails, the previous LaunchAgent files are restored and restarted. The destination working root must not exist; the installer will not merge into it or overwrite an existing database.
+It also copies configuration and attachments under `~/.codex/studioops/control-plane`, migrates GitHub App credentials to `~/.codex/studioops/credentials/github-apps`, applies owner-only directory permissions, and then installs the new agent definitions. If migration or installation fails, the previous LaunchAgent files are restored and restarted. The destination working root must not exist; the installer will not merge into it or overwrite an existing database. Select the active source authority with `STUDIOOPS_ROOT` and `STUDIOOPS_CONFIG_ROOT` before a migration. The private hosted trust file is preserved, and a durable runtime journal retires the old database root after a successful move.
 
 If an unused destination root already exists, first verify no LaunchAgent or process references it, inspect its contents, and rename it to a timestamped sibling backup such as `control-plane.pre-migration-YYYYMMDD-HHMMSS`. Do not delete it during the cutover. Run the installer only after `~/.codex/studioops/control-plane` is absent, and retain the renamed copy until post-migration verification is complete.
 
@@ -589,7 +589,7 @@ npm run self-update -- --plan
 npm run self-update
 ```
 
-The self-updater compares both the configured source branch (`main` by default) and the active immutable runtime provenance. It can therefore republish and restart a stale runtime even when the source checkout was already fast-forwarded by a person or another process. Source divergence and runtime drift are reported separately.
+The self-updater compares both the configured source branch (`main` by default) and the active immutable runtime provenance. It can repair a stale runtime from an already staged, exactly qualified artifact even when the source checkout was already fast-forwarded by a person or another process. Source divergence and runtime drift are reported separately.
 
 It refuses to update or republish the runtime when:
 
@@ -598,10 +598,11 @@ It refuses to update or republish the runtime when:
 - the checkout is on another branch
 - builder or reviewer Codex runs are actively running
 - an unexpired QA-integration or promotion claim is active
+- the exact staged release lacks current authenticated hosted qualification, independent reviews, owner decision, backup or rollback readiness
 
 An absent runtime, a runtime commit that differs from the verified source commit, or invalid runtime provenance is actionable drift. Runtime publication still uses the immutable release staging and atomic `current` symlink swap, so a repair does not execute files directly from the writable source checkout.
 
-Running builder/reviewer runs are ignored only when they are stale, such as a missing runner process when PID checks are enabled or a `startedAt` timestamp older than the configured stale-run window. QA-integration and promotion claims use their durable expiry time: active unexpired claims defer self-update, while terminal, expired, or malformed claims do not. The planner exposes only claim kind, repository-local resource IDs, project ID, fence, timestamps, and expiry; claim IDs and authority digests remain private. After a successful update, the updater restarts these LaunchAgents:
+The planner reports stale builder/reviewer rows separately. The final activation fence requires no running rows; reconcile stale run records before cutover. QA-integration and promotion claims use their durable expiry time: active unexpired claims defer self-update, while terminal, expired, or malformed claims do not. The planner exposes only claim kind, repository-local resource IDs, project ID, fence, timestamps, and expiry; claim IDs and authority digests remain private. After a successful update, the updater restarts these LaunchAgents:
 
 - `com.codex.mission-control.web`
 - `com.codex.mission-control.steward`
@@ -616,6 +617,31 @@ Running builder/reviewer runs are ignored only when they are stale, such as a mi
 During an applied update, StudioOps records a short-lived self-update lease in local state. Claim admission and worker execution check that maintenance boundary, while self-update atomically rechecks active runs and workflow claims before acquiring it. Queued builder/reviewer work and new QA or promotion attempts therefore wait until the fast-forward and LaunchAgent restart window is over instead of being started and interrupted.
 
 Use `studioops.config.md` `defaults.selfUpdate` or CLI flags such as `--branch`, `--remote`, `--stale-run-ms`, `--task`, `--notify`, and `--no-restart` to tune local behavior. `--task` records a StudioOps comment on that task; all material non-dry-run outcomes are recorded as StudioOps events.
+
+### Hosted qualification and recovery
+
+Set `hostedRuntimeRelease.projectId` and `hostedRuntimeRelease.candidateId` in the persistent `studioops.config.md`, or pass `--project` and `--candidate` to self-update. These are selectors only. The owner-only `hosted-qa-trust.json` in the configured control-plane config root supplies machine trust and the signed deployment contract. Caller JSON, an old receipt, local checks, standing authorization, `--force`, and `--no-restart` cannot replace that authority.
+
+`deployRuntime({ activate: false })` packages an immutable release without changing the active runtime. Host and qualify those exact bytes before activation. The runtime measurement includes installed dependencies, file modes, contained npm links, provenance, the actual Node executable, platform/architecture and configuration schema. Self-update consumes this staged artifact; it does not rebuild a different artifact while cutting over. CLI `--plan` reports bounded hosted blockers without fetching or deploying.
+
+Preparation verifies the actual prior runtime against the independently signed rollback contract and records the exact candidate, receipt, target, lease and predecessor. Activation re-observes hosted identity outside the SQLite write fence, then rechecks current persisted policy, reviews, owner decision, revocation, lease, active claims and artifact bytes at the synchronous rename. A failed or stale check preserves the old runtime. Installer failure restores protected state before resuming prior workers.
+
+The final SQLite fence rereads the current source tasks and all bounded same-source/SHA/cycle reviews, including replacement, revoked and skipped rows. Current workflow routing and signed v2 applicability must still agree; the pre-observation snapshot and manifest review IDs alone cannot authorize activation.
+
+Before stopping services or replacing plists, the installer and self-updater durably record the exact prior loaded/disabled service set, plist bytes and permissions, source branch/SHAs, migration destination, authority/config roots and orchestration phase in the private operation journal. The operation ID is printed before effects begin. Unfinished orchestration blocks workflow writes regardless of a stale expiry value. Its lease remains unexpired until explicit closure so previous runtime versions also honor maintenance; expiry is never proof that recovery is safe.
+
+Use the reviewed candidate's CLI to reconcile after process death:
+
+```bash
+node /path/to/reviewed-studioops/src/mission-control-cli.js runtime-recover <operation-id>
+# Equivalent entrypoints:
+node scripts/install-launchagents.js recover <operation-id>
+node src/mission-control-self-update.js recover <operation-id>
+```
+
+These commands accept only the recorded operation ID. They locate its journal using the existing runtime-root configuration, select the recorded authority database/config root in a fresh process when necessary, and reject root-switched direct imports, active recovery owners, changed bindings and settled/replayed operations. Retain the old authority root and reviewed candidate checkout until the operation is settled. Recovery stops the recorded services, quarantines the exact uncertain migration destination, restores only the recorded prior runtime/source/plists, resumes the prior loaded/disabled service set, and verifies it before settling and releasing maintenance. A failed verification retains maintenance. An interruption after durable settlement can only finish already-verified bookkeeping and lease release. A fenced `closedAt` marker records completed cleanup across the source and target roots, followed by an external create-only closure seal. A crash between those writes permits only sealing the committed closure. The external seal rejects replay even from stale database copies; neither path regains rollback authority.
+
+Private owner-only, bounded, atomic/fsynced journals and create-only closure/consumed/authority-root checkpoints live outside both SQLite copies. Interrupted create-only writes can reconcile only their exact same-inode private temporary link under the source fence. `restoreRuntimeCurrent` cannot take an arbitrary previous target, and low-level runtime-only recovery functions reject orchestrated operations. Missing initial distribution authority fails closed with `bootstrap_qualification_missing`; this installation path has no bootstrap or local-test exemption.
 
 ## Uninstall
 
@@ -904,3 +930,229 @@ fallback evidence fails closed. Keep an installation's fallback disabled until
 this exact candidate has completed its required QA/review. Rollback first drains
 running fallback work, restores fail-closed telemetry policy, then restores the
 prior runtime without replacing production data.
+
+## Authenticated hosted QA and promotion
+
+Local suites, previews and `qa-pass` retain their diagnostic meaning. Promotion
+also requires a separately authenticated hosted owner decision. Issued manifests
+and diagnostic owner packets are immutable; collection appends a hosted input
+packet to the existing protected candidate aggregate. The packet binds the
+original packet digest, exact candidate/review cycles, source, immutable artifact,
+policy, deployment, environment readiness, snapshot and physical/simulated device
+results. The final owner receipt contains that packet digest; the packet never
+contains the final receipt, avoiding a hash cycle.
+
+The operator installs `hosted-qa-trust.json` in the configured StudioOps config
+root, mode 0600, owned by the current operator, with no symlink/hard-link. The
+bounded file (64 KiB) uses `studioops.hosted-qa-trust.v1` and a `projects` map keyed
+by project ID. Each entry contains `policyKeys`, `producerKeys`, `observerKeys`,
+`actorKeys` (Ed25519 public PEMs keyed by key ID), `approvedProducerIds`,
+`approvedObserverIds`, `approvedOwnerIds`, `productionOrigins`, `reviewActors`
+(persisted review actor/author to authenticated opaque actor ID), and `deployments`
+keyed by candidate ID. A deployment pins `binding` (HostedRcBinding v1), `origin`,
+`deploymentId`, `environmentId`, `snapshotFingerprint`, `snapshotAuthorizationId`,
+`migrationPlanDigest`, `nativeBuildDigest` and `readiness`. Optional
+`certificateAuthorityPem` supports a controlled private CA. No private signing
+keys, copied records, secret values or caller-supplied callbacks belong here.
+
+`readiness` is normalized by `normalizeHostedDeploymentReadiness`:
+
+- `schemaVersion`: `studioops.hosted-deployment-readiness.v1`.
+- `target`: `projectId`, `repository`, `sourceSha`, `artifactDigest`,
+  `provenanceDigest`, `runtimeDigest`, canonical absolute `runtimeRoot`.
+- `backup`: opaque `id`, `artifactDigest`, `evidenceDigest`, `verifiedAt`, `expiresAt`.
+- `rollback`: `sourceSha`, `artifactDigest`, `provenanceDigest`, `runtimeDigest`,
+  `evidenceDigest`, `verifiedAt`, `expiresAt`.
+- `dataTransferMode`: `none`.
+
+The signed policy's `environmentContractDigest` is the canonical digest of this
+readiness contract, also bound by the producer evidence and current independent
+observation. Both source and integration SHA equal the tested release revision.
+Readiness must identify independently verified backup and rollback artifacts,
+with fresh verification and future expiry. Runtime activation additionally
+compares the measured target and actual predecessor to this contract. Merely
+writing metadata does not create a valid policy, producer, or observer signature.
+
+The controlled HTTPS origin serves
+`/.well-known/studioops/hosted-rc?nonce=<challenge>` as bounded JSON
+`{nonce,payload,proof,transportProof}`. `payload` is HostedRcObservation v1;
+`proof` signs `hostedRcSigningBytes('observation', payload)` with an approved
+independent observer key. The same observer signs
+`hostedRcSigningBytes('observation-response', {nonce,payload,proof})` for
+`transportProof`. The observer must independently verify the actual served
+source/artifact/runtime/deployment, snapshot authorization and isolation,
+migration, normal-auth/device scenarios, native distribution/backend, and backup
+and rollback evidence before signing. It must never echo producer assertions.
+Producer and observer keys/IDs must differ. Static signed JSON cannot answer a
+new challenge. HTTPS certificates are verified, DNS is pinned after address
+classification, redirects are rejected, and each observation has a five-second
+DNS-plus-request budget. Loopback, link-local and metadata targets are forbidden;
+RFC1918/ULA destinations require explicit policy authorization.
+
+An authorized real deployment supplies evidence through these local commands:
+
+```sh
+studioops hosted-qa policy --project PROJECT --candidate CANDIDATE --file signed-policy.json
+studioops hosted-qa collect --project PROJECT --candidate CANDIDATE --file signed-evidence.json
+studioops hosted-qa status --project PROJECT --candidate CANDIDATE
+studioops hosted-qa decide --project PROJECT --candidate CANDIDATE --file signed-owner-decision.json
+studioops hosted-qa verify --project PROJECT --candidate CANDIDATE
+studioops hosted-qa revoke --project PROJECT --candidate CANDIDATE --file signed-revocation.json
+```
+
+Input files use the same private-file constraints as trust configuration. Policy
+and evidence files hold the public API payload plus `proof`. The final decision
+file holds `payload` (ReleaseDecisionObservation v1) and `proof`; it binds the
+hosted packet's `inputsDigest`/`packetDigest`, exact live review rows, revocation
+generation and the digest of the persisted diagnostic QA decision. The owner
+must approve these concrete coordinates through the configured signing channel.
+`qa-fail` retains its existing failure/revocation behavior. Signed hosted
+revocation remains available when the origin is offline and survives restart.
+Collection retries preserve identical evidence and packets; stale versions fail
+at the existing SQLite fence. Status/list output is diagnostic (`display_only`),
+with setup_missing, collecting, failed, stale, revoked and qualified states.
+
+`prepareHostedQaAdmission` re-observes HTTPS for every promotion/recovery admission
+and returns process-local synchronous `assertCurrent` authority for the final
+fence. It rechecks current policy/trust configuration, decision, exact reviews,
+revocation generation, readiness and evidence age before mutation. GitHub
+promotion prepares a branch/PR; it does not deploy production or transfer the QA
+database, test history or writable media. Runtime activation belongs to its
+separate fenced runtime adapter. Missing staging, offline observations or changed
+bindings block admission; unchanged full regression evidence can be reused only
+with a fresh matching origin observation. Restoring old code must preserve hosted
+history and hold release until the authority gate is available.
+
+The adapter tests use explicitly labeled, generated-key HTTPS fixtures and an
+isolated database. Their results validate software behavior and do not constitute
+real hosted release QA, device acceptance, backup readiness or production approval.
+
+The opt-in validation network policy `attested_fixture_tcp` uses Darwin's
+**local IPv4 address class on exactly 64 host-selected ports**. The `tcp4`
+`localhost:port` kernel filter includes assigned local RFC1918 addresses; it is
+not exact-IP or exclusively 127.0.0.1 enforcement. Nonlocal addresses, IPv6,
+unlisted ports and Unix sockets remain denied. No wildcard host/port rule is
+added. The host reserves a bounded port set and separately binds one assigned
+RFC1918 fixture address into a digested environment DTO and private process
+capability. It rechecks local assignment and unchanged environment before and
+after each command and final attestation. Missing addresses, exhausted ports,
+collisions without remaining capacity, or changed bindings fail closed. Tests
+retry only port collisions within that set; they cannot request new targets.
+Changing a child DTO cannot enlarge the kernel's local-address class/port set.
+
+`deny_all` remains the default. The legacy `loopback_only` spelling and existing
+permissions remain compatible; on Darwin its measured `localhost:*` filter is
+the local-address class across TCP ports, not exclusively 127.0.0.1/::1. Its
+attestation now describes that boundary accurately. The versioned disposable
+clone policy records the chosen network contract and fixture digest. This
+opt-in requires a reviewed validator installed through the normal immutable
+harness process; changing a live project setting is not part of implementation.
+The same complete aggregate, executable restrictions, capture limits, deadline,
+filesystem checks and final source attestation still apply. Fixture capability
+does not supply hosted qualification: production origin allowlisting, DNS
+pinning, CA verification and independent signed nonce responses are unchanged.
+
+Hosted authority independence is checked against canonical Ed25519 public-key
+fingerprints (SPKI DER), not key IDs, actor labels or PEM wrapping. Every
+configured producer key must differ from every observer key. Every final owner
+key must differ from both sets; aliases, including unused aliases in a role
+map, reject configuration and qualification. Each producer, observer, owner and policy key map is bounded to 32
+keys. Policy/operator keys must also differ from producer and observer keys. Policy
+signing may share the owner's operator channel; it never replaces
+the independent producer, observer or final owner decision. Existing aliased
+v1 evidence fails closed after this security correction. Replace the offending
+trust configuration and obtain newly authenticated evidence and decisions;
+never rewrite or re-sign stored historical receipts automatically. Config is
+revalidated during collection and at every final admission fence.
+
+
+Hosted review stages use an explicit version transition. Existing valid
+`studioops.release-qa-policy.v1`, decision v1, qualification inputs v1 and
+qualification v1 keep their canonical bytes and 32-review limit. They remain
+eligible only when all current required stages are representable and complete.
+Default accessibility, custom regression or explicit applicability dispositions
+use policy/decision/inputs/qualification v2 and hosted owner packet v2. Evidence
+and observation remain v1 envelopes binding the new policy digest; their signed
+payload versions and normalizations are unchanged. Mixed policy/decision
+versions, unsupported versions and stale v1 receipts cannot authorize v2.
+
+Policy v2 replaces `requiredReviewRoles` with `reviewStages`:
+
+```json
+{
+  "schemaVersion": "studioops.release-review-stages.v1",
+  "tasks": [{
+    "taskId": "task_1",
+    "stages": [{
+      "stageId": "backend",
+      "workflowRequired": true,
+      "disposition": "required",
+      "dispositionDigest": null
+    }, {
+      "stageId": "lead",
+      "workflowRequired": true,
+      "disposition": "required",
+      "dispositionDigest": null
+    }]
+  }]
+}
+```
+
+The complete map includes every current required stage and every stage retained
+in immutable source review evidence. IDs match the configured workflow keys
+(lowercase ASCII letter followed by at most 63 lowercase letters, digits,
+underscores or hyphens). Task and stage IDs are unique and ordered by ASCII
+value. Limits are 32 tasks, 32 stages per task and 128 total stages/review rows;
+64 KiB encoded transport/config/input limits still apply and can reject a
+maximum-count payload with long fields. Overflow is never truncated.
+
+An accepted workflow skip is represented as `not_applicable`, with
+`dispositionDigest` equal to the exact current skipped review-row digest.
+The policy signer and final owner explicitly sign those coordinates. It never
+counts as an independent approval. Backend and lead remain workflow-required,
+approved and independently reviewed. A routing-excluded source skip remains
+visible with `workflowRequired: false` only while its configured stage is known
+and excluded by current public workflow policy. Custom non-lead applicability
+requires the same explicit signed disposition, not an inferred exemption.
+
+`hosted-qa status` includes an unsigned, bounded current `reviewStages` proposal
+(or null when current evidence is incomplete); it is diagnostic only. An
+authorized operator can inspect it when preparing a new signed v2 policy. Then
+collect newly authenticated evidence for that policy, issue a new hosted packet
+and obtain a new exact signed owner decision. Never rewrite, automatically
+re-sign or reinterpret historical manifests, packets or receipts during this
+transition. List summaries omit the full proposal to keep page payloads bounded.
+
+Every admission reads exact current task/project rows and up to 128 current
+same-subject/candidate-cycle review rows, in addition to manifest references.
+Public workflow selection establishes the latest accepted stage review. Missing,
+wrong-project, stale, replaced or revoked rows and equal-time replacement
+ambiguity fail closed; changing requirements or skip dispositions also requires
+new authority. The fence adds two bounded reads through existing indexed task
+and review access paths. A normal evidence write reports six logical reads and
+a qualification lookup five, versus four and three before this change. The
+runtime consumer must provide these same fresh task/current-review coordinates
+inside its own final fence; copied manifest review IDs alone are insufficient.
+
+## Hosted RC standards rollout
+
+Use `studioops adopt-default-standards --all --plan --limit 50 --json` for a
+read-only inventory. A returned `nextAfter` is the stable project ID cursor for
+the next page (`--after PROJECT_ID`). No candidate or task scan is needed to
+classify project setup. The inventory reports required policy version, missing
+standard references and the next setup/evidence action; it never certifies a
+running environment or release readiness.
+
+Apply only reviewed, authorized adoption with
+`studioops adopt-default-standards PROJECT`. `--all` applies at most the selected
+page and can resume with the same cursor. Each project is adopted independently;
+custom settings and signed policies survive, and unchanged adoption performs no
+state write or duplicate audit event. The existing owner dispatch pause is not
+changed. Completed/frozen work and approval history are not requeued or rebuilt.
+
+Policy adoption does not provision hosting, copy production data, collect hosted
+evidence, restart services or authorize outbound effects. Follow the bundled
+Hosted Release Candidate QA standard for an authorized isolated snapshot,
+migration rehearsal, physical/native acceptance, same-artifact promotion and
+production backup/rollback. The shared hosted policy and qualification authority
+must validate any new release, independently of historical QA or greenlights.

@@ -37,7 +37,7 @@ import {
   assertCurrentIsolatedTestAuthority,
   consumeIsolatedTestAuthority,
 } from "./test-authority-realm.js";
-import { fileExists } from "./config.js";
+import { fileExists, withDefaultProjectStandards } from "./config.js";
 import {
   assertFailureIncident,
   claimPaidFailureAttempt,
@@ -1125,11 +1125,11 @@ function upsertEntity(db, table, item, sequence, payload = JSON.stringify(item))
     .run(item.id, sequence, item.projectId || "", item.status || "", item.integrationCommit || "", item.updatedAt || "", payload);
 }
 
-function writeStateToOpenDatabase(db, state, options = {}) {
+function writeStateToOpenDatabase(db, state, options = {}, snapshot = null) {
   assertFullCandidateHistoryPreserved(db, state.candidates || [], options);
   assertFullReviewHistoryPreserved(db, state.reviews || []);
   assertFullQaAuthorityPreserved(db, state, options);
-  assertOwnerQaPacketMirrors(state);
+  assertOwnerQaPacketMirrors(state, {}, snapshot);
   const previous = db.prepare("SELECT version FROM state_meta WHERE singleton_id = 1").get();
   const version = Number(previous?.version || 0) + 1;
   const updatedAt = state.meta?.updatedAt || new Date().toISOString();
@@ -2002,7 +2002,42 @@ function historicalOwnerQaBundle(candidate, bundle) {
   return { ...bundle, tasks: packet.tasks };
 }
 
-function assertOwnerQaPacketMirrors(state, options = {}) {
+function exactDefaultStandardsHistory(state, candidate, bundle, snapshot) {
+  if (!snapshot) return false;
+  const unchanged = (table, item) => item && snapshot.tables[table].get(item.id)?.payload === JSON.stringify(item);
+  if (!unchanged("candidates", candidate) || !unchanged("qaBundles", bundle)) return false;
+  const project = state.projects.find((item) => item.id === candidate.projectId);
+  const priorProject = parsePayload(snapshot.tables.projects.get(candidate.projectId)?.payload, null);
+  const previousStandards = candidate.qaPacket.project?.definition?.standards;
+  if (!project || !priorProject || !Array.isArray(previousStandards)) return false;
+  const requiredStandards = withDefaultProjectStandards(previousStandards);
+  if (canonicalJson(requiredStandards) === canonicalJson(previousStandards)
+    || canonicalJson(project.standards) !== canonicalJson(requiredStandards)) return false;
+  if (![previousStandards, requiredStandards].some((standards) =>
+    canonicalJson(priorProject.standards) === canonicalJson(standards))) return false;
+  const { standards: ignoredCurrentStandards, updatedAt: ignoredCurrentTime, ...currentDefinition } = project;
+  const { standards: ignoredPriorStandards, updatedAt: ignoredPriorTime, ...priorDefinition } = priorProject;
+  if (canonicalJson(currentDefinition) !== canonicalJson(priorDefinition)) return false;
+  for (const source of candidate.manifest.sources) {
+    if (!unchanged("tasks", state.tasks.find((item) => item.id === source.taskId))) return false;
+    for (const review of source.reviews) {
+      if (!unchanged("reviews", state.reviews.find((item) => item.id === review.id))) return false;
+    }
+  }
+  const priorMeta = parsePayload(snapshot.meta, {});
+  if (canonicalJson(state.meta?.promotionAttemptClaims?.[candidate.id] ?? null)
+    !== canonicalJson(priorMeta.promotionAttemptClaims?.[candidate.id] ?? null)) return false;
+  // Only storage of the exact old records is permitted. This historical view
+  // never reaches owner decisions, promotion claims or release qualification.
+  // Recompute every other packet-bound project/task definition normally.
+  try {
+    assertCurrentOwnerQaPacket({ ...state, projects: state.projects.map((item) => item.id === project.id
+      ? { ...item, standards: previousStandards } : item) }, candidate, bundle);
+    return true;
+  } catch { return false; }
+}
+
+function assertOwnerQaPacketMirrors(state, options = {}, snapshot = null) {
   const candidatesById = new Map((state.candidates || []).map((candidate) => [candidate.id, candidate]));
   const bundlesById = new Map((state.qaBundles || []).map((bundle) => [bundle.id, bundle]));
   for (const candidate of state.candidates || []) {
@@ -2036,7 +2071,8 @@ function assertOwnerQaPacketMirrors(state, options = {}) {
     ) {
       const legacyPacket = packet.schemaVersion === LEGACY_OWNER_QA_PACKET_SCHEMA_VERSION;
       if (!legacyPacket) {
-        assertCurrentOwnerQaPacket(state, candidate, bundle);
+        try { assertCurrentOwnerQaPacket(state, candidate, bundle); }
+        catch (error) { if (!exactDefaultStandardsHistory(state, candidate, bundle, snapshot)) throw error; }
       } else if (candidate.status === "release_candidate_ready") {
         const exactRecoveryWriter = options.mergedPromotionRecoveryCapability === MERGED_PROMOTION_RECOVERY_WRITE
           && options.mergedPromotionRecoveryCandidateId === candidate.id;
@@ -2522,7 +2558,7 @@ function assertProposedQaAuthorityPreserved(state, snapshot, options = {}) {
   assertPromotionClaimChanges(state, snapshot, options);
   assertMergedPromotionRecoveryTransitions(state, snapshot, options);
   assertActiveCandidatesDoNotUseInvalidatedReviews(state);
-  assertOwnerQaPacketMirrors(state, options);
+  assertOwnerQaPacketMirrors(state, options, snapshot);
 }
 
 function assertValidTaskStatuses(state) {
@@ -2564,7 +2600,7 @@ function prepareMutationWrite(state, snapshot, options = {}) {
       assertValidTaskStatuses(state);
     }
   }
-  assertOwnerQaPacketMirrors(state, options);
+  assertOwnerQaPacketMirrors(state, options, snapshot);
   const plan = { metaPayload: JSON.stringify(state.meta || {}), updatedAt: state.meta?.updatedAt, upserts: [], deletes: [] };
   for (const table of ENTITY_TABLES) {
     const previousItems = snapshot.tables[table];
@@ -3114,6 +3150,9 @@ export async function readDatabaseStateReadOnly() {
 }
 
 export function maintenanceWriteBlocker(state, input = {}) {
+  const unfinished = Object.values(state?.meta?.runtimeActivationOperations || {}).find((op) =>
+    op.orchestration && !op.closedAt);
+  if (unfinished) return { id: unfinished.leaseId, expiresAt: "exact-operation recovery", operationId: unfinished.id };
   const lease = state?.meta?.selfUpdateLease;
   if (!lease || typeof lease !== "object") return null;
   const nowMs = Number.isFinite(Number(input.nowMs)) ? Number(input.nowMs) : Date.now();
@@ -3156,7 +3195,7 @@ export async function writeDatabaseState(state) {
         state.meta = state.meta || {};
         recordOperationalArchiveMetadata(state, archived, now);
       }
-      writeStateToOpenDatabase(db, state);
+      writeStateToOpenDatabase(db, state, {}, snapshot);
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
@@ -3168,6 +3207,7 @@ export async function writeDatabaseState(state) {
 
 async function prepareDatabaseMutation(state, mutator, options) {
   assertMaintenanceWriteAllowed(state);
+  const adoptionBefore = options.operationName === "project.adopt_standards" ? JSON.stringify(state) : null;
   const snapshot = mutationSnapshot(state);
   reconcileStateIntegrity(state);
 
@@ -3178,6 +3218,11 @@ async function prepareDatabaseMutation(state, mutator, options) {
   assertNativeWorkspaceIngress(state, snapshot, options);
   assertOperatorCandidateIngress(state, snapshot, options, true);
   assertProposedQaAuthorityPreserved(state, snapshot, options);
+  // A raced explicit adopter may observe the already-current snapshot.
+  // This grants no write or current release authority and never holds a writer.
+  if (adoptionBefore !== null && result?.changed === false && JSON.stringify(state) === adoptionBefore) {
+    return { noMutation: true, result };
+  }
   reconcileStateIntegrity(state);
   state.meta = state.meta || {};
   const archived = compactOperationalHistory(state);
@@ -3269,6 +3314,7 @@ export async function mutateDatabaseState(mutator, options = {}) {
         const snapshot = await withStateDatabaseRead(readStateSnapshot);
         expectedVersion = snapshot.version;
         prepared = await prepareDatabaseMutation(snapshot.state, mutator, options);
+        if (prepared.noMutation) return prepared.result;
       }
       // Rebuilding a conflicted plan consumes the same finite retry budget.
       // Expiry here is not evidence that the write connection was queued/busy.
@@ -4823,6 +4869,9 @@ function hostedRcStorageError(code) {
   const error = new Error(code); error.code = code; return error;
 }
 function assertHostedRcProtectedState(state, snapshot) {
+  if (JSON.stringify(state.meta?.runtimeActivationOperations || {}) !== JSON.stringify(JSON.parse(snapshot.meta || "{}").runtimeActivationOperations || {})) {
+    throw hostedRcStorageError("authority_required");
+  }
   for (const table of ["projects", "candidates"]) {
     for (const item of state[table] || []) {
       const prior = snapshot.tables[table].get(item.id);
@@ -4837,6 +4886,46 @@ function assertHostedRcProtectedState(state, snapshot) {
       }
     }
   }
+}
+
+function hostedRcSourceTasks(db, candidate, projectId) {
+  const ids = (candidate?.manifest?.sources || []).map((source) => source.taskId);
+  if (ids.length > 32 || new Set(ids).size !== ids.length) throw hostedRcStorageError("history_limit");
+  return ids.length ? db.prepare(`SELECT payload FROM tasks WHERE project_id = ? AND id IN (${ids.map(() => "?").join(",")}) ORDER BY id`)
+    .all(projectId, ...ids).map((row) => parsePayload(row.payload, null)) : [];
+}
+
+// The canonical owner packet also binds the authoritative bundle and direct
+// dependency definitions. Read only these bounded rows, never the whole board.
+function hostedRcOwnerQaRows(db, candidate, projectId) {
+  if (!candidate) return { bundle: null, tasks: [], dependencyTasks: [], queryCount: 0 };
+  const bundle = parsePayload(db.prepare("SELECT payload FROM qa_bundles WHERE id = ? AND project_id = ?")
+    .get(candidate.qaBundleId, projectId)?.payload, null);
+  const sources = hostedRcSourceTasks(db, candidate, projectId);
+  const sourceIds = new Set(sources.map((task) => task.id));
+  const dependencies = [...new Set(sources.flatMap((task) => {
+    if (task.dependsOnTaskIds == null) return [];
+    if (!Array.isArray(task.dependsOnTaskIds) || task.dependsOnTaskIds.length > 128 || task.dependsOnTaskIds.some((id) => typeof id !== "string" || !id || id.length > 160)) {
+      throw hostedRcStorageError("candidate_mismatch");
+    }
+    return task.dependsOnTaskIds;
+  }))].filter((id) => !sourceIds.has(id)).sort();
+  if (dependencies.length > 128) throw hostedRcStorageError("history_limit");
+  const rows = dependencies.length ? db.prepare(`SELECT payload FROM tasks WHERE id IN (${dependencies.map(() => "?").join(",")}) ORDER BY id`)
+    .all(...dependencies).map((row) => parsePayload(row.payload, null)) : [];
+  return { bundle, tasks: sources, dependencyTasks: rows,
+    queryCount: 1 + (candidate.manifest.sources.length ? 1 : 0) + (dependencies.length ? 1 : 0) };
+}
+
+function hostedRcCurrentReviews(db, candidate, projectId) {
+  const sources = candidate?.manifest?.sources || [];
+  if (!sources.length) return [];
+  const rows = db.prepare(`SELECT r.payload FROM reviews r JOIN tasks t ON t.id = r.task_id WHERE t.project_id = ? AND (${sources.map(() =>
+    "(r.task_id = ? AND json_extract(r.payload, '$.subjectSha') = ? AND json_extract(r.payload, '$.candidateCycle') = ?)"
+  ).join(" OR ")}) ORDER BY r.created_at DESC, r.id DESC LIMIT 129`)
+    .all(projectId, ...sources.flatMap((source) => [source.taskId, source.headSha, source.candidateCycle]));
+  if (rows.length > 128) throw hostedRcStorageError("history_limit");
+  return rows.map((row) => parsePayload(row.payload, null));
 }
 
 /** Internal persistence port; only workflow-state's hosted RC adapter supplies mutator. No network IO in a transaction. */
@@ -4861,8 +4950,9 @@ export async function mutateHostedRcAggregate(input, mutator) {
       if (reviewIds.length > 128) throw hostedRcStorageError("history_limit");
       const reviews = reviewIds.length ? db.prepare(`SELECT payload FROM reviews WHERE id IN (${reviewIds.map(() => "?").join(",")}) ORDER BY id`)
         .all(...reviewIds).map((r) => parsePayload(r.payload, null)) : [];
+      const { bundle, tasks, dependencyTasks, queryCount: ownerQaQueries } = hostedRcOwnerQaRows(db, candidate, input.projectId);
       const result = mutator({ project: structuredClone(project), candidate: structuredClone(candidate),
-        reviews, record: structuredClone(previous) });
+        bundle, reviews, tasks, dependencyTasks, currentReviews: hostedRcCurrentReviews(db, candidate, input.projectId), record: structuredClone(previous) });
       if (!result || typeof result.then === "function") throw hostedRcStorageError("authority_required");
       if (JSON.stringify(result.record) !== JSON.stringify(previous)) {
         if (!result.record || result.record.version !== input.expectedVersion + 1
@@ -4874,7 +4964,7 @@ export async function mutateHostedRcAggregate(input, mutator) {
       }
       db.exec("COMMIT");
       return { ...result.value, version: result.record?.version || 0,
-        queryCount: (candidate ? 3 : 2) + (reviewIds.length ? 1 : 0) };
+        queryCount: (candidate ? 3 : 2) + (reviewIds.length ? 1 : 0) + ownerQaQueries + (candidate?.manifest?.sources?.length ? 1 : 0) };
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }, { operationName: "hosted_rc.fenced_aggregate" });
 }
@@ -4891,6 +4981,55 @@ export async function readHostedRcAggregate(projectId, candidateId = "", include
     if (reviewIds.length > 128) throw hostedRcStorageError("history_limit");
     const reviews = reviewIds.length ? db.prepare(`SELECT payload FROM reviews WHERE id IN (${reviewIds.map(() => "?").join(",")}) ORDER BY id`)
       .all(...reviewIds).map((r) => parsePayload(r.payload, null)) : [];
-    return { project, candidate, reviews, queryCount: (candidateId ? 2 : 1) + (reviewIds.length ? 1 : 0) };
+    const { bundle, tasks, dependencyTasks, queryCount: ownerQaQueries } = includeReviews
+      ? hostedRcOwnerQaRows(db, candidate, projectId) : { bundle: null, tasks: [], dependencyTasks: [], queryCount: 0 };
+    const currentReviews = includeReviews ? hostedRcCurrentReviews(db, candidate, projectId) : [];
+    return { project, candidate, bundle, reviews, tasks, dependencyTasks, currentReviews, queryCount: (candidateId ? 2 : 1) + (reviewIds.length ? 1 : 0)
+      + ownerQaQueries + (includeReviews && candidate?.manifest?.sources?.length ? 1 : 0) };
+  });
+}
+
+/** Workflow-state internal port: no network or asynchronous work inside this fence.
+ * The preparation is committed before any filesystem mutation. If COMMIT fails
+ * after an effect, undo runs before releasing the fence; a process crash leaves
+ * the durable preparation available for exact-operation reconciliation.
+ */
+export async function mutateRuntimeActivationState(input, mutator) {
+  return withStateDatabaseConnection((db) => {
+    db.exec("BEGIN IMMEDIATE");
+    let undo;
+    try {
+      const row = db.prepare("SELECT payload FROM state_meta WHERE singleton_id = 1").get();
+      const meta = parsePayload(row?.payload, {});
+      const project = parsePayload(db.prepare("SELECT payload FROM projects WHERE id = ?").get(input.projectId)?.payload, null);
+      const candidate = parsePayload(db.prepare("SELECT payload FROM candidates WHERE id = ? AND project_id = ?")
+        .get(input.candidateId, input.projectId)?.payload, null);
+      const ids = [...new Set((candidate?.manifest?.sources || []).flatMap((s) => (s.reviews || []).map((r) => r.id)))];
+      if (ids.length > 128) throw hostedRcStorageError("history_limit");
+      const reviews = ids.length ? db.prepare(`SELECT payload FROM reviews WHERE id IN (${ids.map(() => "?").join(",")}) ORDER BY id`)
+        .all(...ids).map((r) => parsePayload(r.payload, null)) : [];
+      const { bundle, tasks, dependencyTasks } = hostedRcOwnerQaRows(db, candidate, input.projectId);
+      const currentReviews = hostedRcCurrentReviews(db, candidate, input.projectId);
+      const activeRuns = db.prepare("SELECT id FROM runs WHERE status = 'running' LIMIT 1").all();
+      const result = mutator({ meta, project, candidate, bundle, reviews, tasks, dependencyTasks, currentReviews, record: candidate?.hostedRc, activeRuns });
+      if (!result || typeof result.then === "function") throw hostedRcStorageError("authority_required");
+      undo = result.undo;
+      db.prepare("UPDATE state_meta SET payload = ?, version = version + 1 WHERE singleton_id = 1").run(JSON.stringify(meta));
+      db.exec("COMMIT");
+      return result.value;
+    } catch (error) {
+      let recoveryError;
+      try { undo?.(); } catch (failure) { recoveryError = failure; }
+      db.exec("ROLLBACK");
+      if (recoveryError) throw new AggregateError([error, recoveryError], "Runtime cutover persistence and recovery failed; maintenance remains active.");
+      throw error;
+    }
+  }, { operationName: "runtime_activation.fenced_cutover" });
+}
+
+export async function readRuntimeActivationOperation(id) {
+  return withStateDatabaseRead((db) => {
+    const meta = parsePayload(db.prepare("SELECT payload FROM state_meta WHERE singleton_id = 1").get()?.payload, {});
+    return meta.runtimeActivationOperations?.[id] || null;
   });
 }

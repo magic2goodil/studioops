@@ -81,7 +81,7 @@ function runtimeVerification(commit, valid = true) {
   };
 }
 
-test("clean self-update dry-run detects origin/main ahead and live run fast-forwards", async () => {
+test("self-update detects ahead source but cannot fast-forward without hosted qualification", async () => {
   const fixture = await createFixture();
   try {
     const before = await git(fixture.repoPath, ["rev-parse", "main"]);
@@ -97,7 +97,7 @@ test("clean self-update dry-run detects origin/main ahead and live run fast-forw
       notify: false,
     });
 
-    assert.equal(dryRun.status, "ready");
+    assert.equal(dryRun.status, "blocked_hosted_qualification");
     assert.equal(dryRun.localCommit, before);
     assert.equal(dryRun.remoteCommit, remote);
     assert.equal(dryRun.remoteAhead, 1);
@@ -114,20 +114,16 @@ test("clean self-update dry-run detects origin/main ahead and live run fast-forw
       notify: false,
     });
 
-    assert.equal(applied.status, "updated");
-    assert.equal(applied.previousCommit, before);
-    assert.equal(applied.currentCommit, remote);
-    assert.ok(applied.selfUpdateLease.id);
+    assert.equal(applied.status, "blocked_hosted_qualification");
     assert.equal(applyState.meta.selfUpdateLease, undefined);
-    assert.equal(await git(fixture.repoPath, ["rev-parse", "main"]), remote);
-    assert.equal(applied.restartResults.length, DEFAULT_RESTART_AGENT_LABELS.length);
-    assert.equal(applied.restartResults[0].status, "skipped");
+    assert.equal(await git(fixture.repoPath, ["rev-parse", "main"]), before);
+    assert.equal(applied.restartResults, undefined);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
 
-test("self-update publishes a stale runtime when source main already matches origin", async () => {
+test("runtime-only repair rejects missing qualification and never invokes deployRuntimeFn", async () => {
   const fixture = await createFixture();
   try {
     const sourceCommit = await git(fixture.repoPath, ["rev-parse", "main"]);
@@ -141,11 +137,11 @@ test("self-update publishes a stale runtime when source main already matches ori
       notify: false,
     });
 
-    assert.equal(dryRun.status, "ready");
+    assert.equal(dryRun.status, "blocked_hosted_qualification");
     assert.equal(dryRun.sourceUpdateAvailable, false);
     assert.equal(dryRun.runtimeUpdateAvailable, true);
     assert.equal(dryRun.runtimeCommit, staleRuntimeCommit);
-    assert.match(dryRun.reason, /does not match local source/);
+    assert.match(dryRun.runtimeReason, /does not match local source/);
 
     const deployments = [];
     const applied = await runSelfUpdate({
@@ -161,18 +157,16 @@ test("self-update publishes a stale runtime when source main already matches ori
       notify: false,
     });
 
-    assert.equal(applied.status, "updated");
+    assert.equal(applied.status, "blocked_hosted_qualification");
     assert.equal(applied.sourceUpdateAvailable, false);
-    assert.equal(applied.currentCommit, sourceCommit);
-    assert.equal(deployments.length, 1);
-    assert.equal(deployments[0].sourceRoot, fixture.repoPath);
+    assert.equal(deployments.length, 0);
     assert.equal(await git(fixture.repoPath, ["rev-parse", "main"]), sourceCommit);
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
 });
 
-test("self-update repairs invalid runtime provenance and no-ops for an aligned verified runtime", async () => {
+test("invalid runtime repair requires hosted qualification; aligned runtime remains a no-op", async () => {
   const fixture = await createFixture();
   try {
     const sourceCommit = await git(fixture.repoPath, ["rev-parse", "main"]);
@@ -184,7 +178,7 @@ test("self-update repairs invalid runtime provenance and no-ops for an aligned v
       record: false,
       notify: false,
     });
-    assert.equal(invalid.status, "ready");
+    assert.equal(invalid.status, "blocked_hosted_qualification");
     assert.equal(invalid.runtimeUpdateAvailable, true);
     assert.match(invalid.runtimeReason, /invalid provenance/);
 
@@ -378,7 +372,7 @@ test("self-update defers while bounded QA integration or promotion claims are ac
   }
 });
 
-test("self-update lease acquisition rechecks workflow claims that arrive after planning", async () => {
+test("missing qualification rejects before a self-update preparation hook can run", async () => {
   const fixture = await createFixture();
   try {
     await commitFile(fixture.writerPath, "app.txt", "remote\n", "remote update");
@@ -408,8 +402,8 @@ test("self-update lease acquisition rechecks workflow claims that arrive after p
       },
     });
 
-    assert.equal(report.status, "blocked_active_workflow_claims");
-    assert.equal(report.activeWorkflowClaimBlockers[0].kind, "qa_integration");
+    assert.equal(report.status, "blocked_hosted_qualification");
+    assert.equal(state.meta.qaIntegrationAttemptClaims, undefined);
     assert.equal(state.meta.selfUpdateLease, undefined);
     assert.equal(await git(fixture.repoPath, ["rev-parse", "main"]), before);
   } finally {
@@ -471,7 +465,7 @@ test("self-update ignores stale running builder or reviewer runs", async () => {
       notify: false,
     });
 
-    assert.equal(report.status, "ready");
+    assert.equal(report.status, "blocked_hosted_qualification");
     assert.equal(report.activeRunBlockers.length, 0);
     assert.equal(report.staleActiveRuns.length, 1);
     assert.match(report.staleActiveRuns[0].staleReason, /started_at_stale/);
