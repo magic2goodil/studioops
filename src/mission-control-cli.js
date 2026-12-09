@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { runHostedQaCommand } from "./hosted-qa-adapter.js";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
@@ -43,6 +44,7 @@ import { recoverAbandonedQaClaim } from "./qa-claim-recovery.js";
 import { resolveQaIntegrationOptions } from "./qa-integration-options.js";
 import { formatPromotionReport, planPromotions, runPromotion } from "./promotion.js";
 import { formatSelfUpdateReport, runSelfUpdate } from "./self-update.js";
+import { reconcileRuntimeOperation } from "./runtime-activation.js";
 import { branchWebUrl, integrationBranchName } from "./integration-policy.js";
 import {
   canonicalCreditPolicyConfig,
@@ -51,6 +53,7 @@ import {
   INSTALLED_AUTOMATION_CAPACITY,
   loadConfig,
   MODULAR_ARCHITECTURE_STANDARD,
+  HOSTED_RC_STANDARD,
   projectFromConfig,
   writeConfig,
 } from "./config.js";
@@ -62,6 +65,7 @@ import {
   defaultStudioOpsWorkspaceRoot,
 } from "./runtime-paths.js";
 import { buildQaReviewList } from "./qa-review-list.js";
+import { planHostedRcAdoption, formatHostedRcAdoptionPlan } from "./hosted-rc-adoption.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -311,6 +315,7 @@ async function setup() {
         integrationBranch: "",
         standards: [
           MODULAR_ARCHITECTURE_STANDARD,
+          HOSTED_RC_STANDARD,
           "standards/engineering.md",
           "standards/design-system.md",
           "standards/frontend.md",
@@ -455,7 +460,8 @@ Commands:
   add-project --key --name      Add a project
   update-project PROJECT        Update project settings and Trust Leads policy
   adopt-default-standards PROJECT|--all
-                                Idempotently add required StudioOps standards
+                                Add required standards without replaying historical work
+                                --plan [--json] is read-only; --limit 1..50 --after PROJECT_ID resumes
   add-task --project --title    Add a task
   update-task TASK_ID           Update task status, branch, PR, or metadata
   status TASK_ID --status       Mutate task status (builder_review also requires --subject-sha FULL_SHA)
@@ -479,13 +485,16 @@ Commands:
                                 Fail the exact immutable candidate and return its tasks for changes
   promote                       Create a release-candidate PR from an owner-approved candidate
   notifier                      Send local owner/failure notifications
+  runtime-recover <operation-id> Reconcile the recorded runtime and service operation
   self-update                   Fast-forward StudioOps main and restart workers
   backup [--output PATH]        Create a transactionally consistent SQLite backup
   runs                          List dispatch runs
   run-prompt RUN_ID             Print the prompt snapshot for a dispatch run
   update-run RUN_ID             Update dispatch run status, thread ID, or notes
   prompt TASK_ID --role         Print builder, architect, reviewer, QA, or release-manager prompt
-  qa-list [--json]              List actionable QA tasks/bundles and exact decision coordinates
+  qa-list [--json]              List QA tasks/bundles, hosted states and exact decision coordinates
+  hosted-qa policy|collect|decide|revoke|verify|status --project ID --candidate ID [--file SIGNED_JSON]
+                               Inspect or collect authenticated hosted release authority
 
 Task fields:
   --story                       User story, such as "As a customer..."
@@ -578,6 +587,12 @@ Automation:
     return;
   }
 
+  if (command === "hosted-qa") {
+    const result = await runHostedQaCommand({ action: args._[1], projectId: args.project,
+      candidateId: args.candidate, file: args.file });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
   if (command === "qa-list") {
     const state = await readState();
     const projectFilter = args.project
@@ -600,6 +615,8 @@ Automation:
         id: task.id,
         project: project?.key || task.projectId,
         actionable: task.actionable ? "yes" : "no",
+        hostedQa: task.hostedQa.status,
+        hostedOrigin: task.hostedQa.origin,
         decisionSelector: task.decisionSelector
           ? `${task.decisionSelector.kind}:${task.decisionSelector.id}`
           : "",
@@ -640,6 +657,8 @@ Automation:
       "id",
       "project",
       "actionable",
+      "hostedQa",
+      "hostedOrigin",
       "decisionSelector",
       "qaBundleId",
       "candidateId",
@@ -936,24 +955,24 @@ Automation:
 
   if (command === "adopt-default-standards") {
     const state = await readStateReadOnly();
-    const projects = args.all
-      ? state.projects
-      : [state.projects.find((project) => (
-          project.id === (args._[1] || args.project)
-          || project.key === (args._[1] || args.project)
-        ))].filter(Boolean);
-    if (!projects.length) {
-      throw new Error(args.all
-        ? "No projects are registered."
-        : `Unknown project: ${args._[1] || args.project || "(missing)"}`);
+    const target = args._[1] || args.project;
+    if (!args.all && !state.projects.some((project) => [project.id, project.key].includes(target))) {
+      throw new Error(`Unknown project: ${target || "(missing)"}`);
     }
-    let changed = 0;
-    for (const project of projects) {
-      const result = await adoptDefaultProjectStandards(project.id);
-      if (result.changed) changed += 1;
-      console.log(`${result.changed ? "Updated" : "Already current"} ${project.key}: ${result.project.standards.join(", ")}`);
+    const plan = planHostedRcAdoption(state.projects, {
+      project: args.all ? "" : target, limit: args.limit === undefined ? 50 : Number(args.limit), after: args.after || "",
+    });
+    if (args.plan) {
+      console.log(args.json ? JSON.stringify(plan, null, 2) : formatHostedRcAdoptionPlan(plan));
+      return;
     }
-    console.log(`Adopted required standards for ${changed} project(s); ${projects.length - changed} already current.`);
+    const results = [];
+    for (const item of plan.items) {
+      const result = await adoptDefaultProjectStandards(item.projectId);
+      results.push({ projectId: item.projectId, changed: result.changed, added: result.added });
+    }
+    console.log(args.json ? JSON.stringify({ results, nextAfter: plan.nextAfter }, null, 2)
+      : `${formatHostedRcAdoptionPlan(plan)}\nAdopted standards for ${results.filter((item) => item.changed).length} project(s); historical work preserved.`);
     return;
   }
 
@@ -1321,6 +1340,10 @@ Automation:
     return;
   }
 
+  if (command === "runtime-recover") {
+    if (args._.length !== 2 || Object.keys(args).some((key) => key !== "_")) throw new Error("Usage: studioops runtime-recover <operation-id>");
+    console.log(JSON.stringify(await reconcileRuntimeOperation(args._[1]))); return;
+  }
   if (command === "self-update") {
     const config = await loadConfig();
     const defaults = {
@@ -1329,6 +1352,8 @@ Automation:
     };
     const report = await runSelfUpdate({
       repoPath: args.repo || args["repo-path"] || defaults.repoPath || process.cwd(),
+      projectId: args.project || defaults.projectId,
+      candidateId: args.candidate || defaults.candidateId,
       remote: args.remote || defaults.remote,
       branch: args.branch || defaults.branch || defaults.defaultBranch,
       staleRunMs: args["stale-run-ms"] || defaults.staleRunMs,
@@ -1338,6 +1363,7 @@ Automation:
       notify: args["no-notify"] ? false : booleanOption(args.notify || defaults.notify, false),
       recordNoop: booleanOption(args["record-noop"] || defaults.recordNoop, false),
       dryRun: Boolean(args.plan || args["dry-run"] || args.dryRun),
+      fetch: args.plan || args["dry-run"] || args.dryRun ? false : undefined,
       checkPids: args["check-pids"] ? true : booleanOption(defaults.checkPids, false),
     });
     if (args.json) console.log(JSON.stringify(report, null, 2));

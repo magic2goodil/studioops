@@ -1,4 +1,5 @@
 import { qaDecisionCoordinatesForState } from "./store.js";
+import { hostedQaCoordinatesFromState, hostedQaStatus } from "./hosted-qa-adapter.js";
 
 const QA_DECISION_TASK_STATUSES = new Set([
   "qa_review",
@@ -17,6 +18,18 @@ function exactCandidateCoordinates(candidate, ownerQaPacketDigest) {
     integrationSha,
     ownerQaPacketDigest,
   };
+}
+
+function hostedReviewStatus(state, candidate, bundle) {
+  let coordinates = { candidate, project: state.projects.find(project => project.id === candidate?.projectId),
+    bundle: bundle || null, tasks: [], dependencyTasks: [], reviews: [], currentReviews: [] };
+  if (candidate) {
+    try {
+      const current = hostedQaCoordinatesFromState(state, candidate.id);
+      if (current.currentReviews.length <= 128) coordinates = { ...current, bundle: bundle || null };
+    } catch { /* Incomplete or overlarge projections remain display-only and stale. */ }
+  }
+  return hostedQaStatus(coordinates);
 }
 
 /**
@@ -52,6 +65,7 @@ export function buildQaReviewList(state, options = {}) {
     const actionable = Boolean(coordinates && bundleMatches);
     return {
       task,
+      hostedQa: hostedReviewStatus(state, candidate, bundle),
       actionable,
       qaBundleId: actionable ? bundle.id : "",
       candidateId: actionable ? coordinates.candidateId : "",
@@ -76,6 +90,7 @@ export function buildQaReviewList(state, options = {}) {
       if (!coordinates || candidate.qaBundleId !== bundle.id) return null;
       return {
         bundle,
+        hostedQa: hostedReviewStatus(state, candidate, bundle),
         actionable: true,
         candidateId: coordinates.candidateId,
         manifestDigest: coordinates.manifestDigest,

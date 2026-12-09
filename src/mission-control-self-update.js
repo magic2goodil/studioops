@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { reconcileRuntimeOperation } from "./runtime-activation.js";
 import { loadConfig } from "./config.js";
 import { formatSelfUpdateReport, runSelfUpdate } from "./self-update.js";
 
@@ -56,6 +57,8 @@ async function optionsFrom(args) {
   const defaults = selfUpdateDefaults(config);
   return {
     repoPath: args.repo || args["repo-path"] || defaults.repoPath || process.cwd(),
+    projectId: args.project || defaults.projectId,
+    candidateId: args.candidate || defaults.candidateId,
     remote: args.remote || defaults.remote,
     branch: args.branch || defaults.branch || defaults.defaultBranch,
     staleRunMs: numberFrom(args["stale-run-ms"] || defaults.staleRunMs, undefined),
@@ -65,6 +68,7 @@ async function optionsFrom(args) {
     notify: args["no-notify"] ? false : booleanDefault(args.notify || defaults.notify, false),
     recordNoop: booleanDefault(args["record-noop"] || defaults.recordNoop, false),
     dryRun: Boolean(args.plan || args["dry-run"] || args.dryRun),
+    fetch: args.plan || args["dry-run"] || args.dryRun ? false : undefined,
     checkPids: args["check-pids"] ? true : booleanDefault(defaults.checkPids, false),
     intervalSeconds: numberFrom(args.interval || args["interval-seconds"] || defaults.intervalSeconds, DEFAULT_INTERVAL_SECONDS),
   };
@@ -91,11 +95,16 @@ async function runWatch(args) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args._[0] === "recover") {
+    if (args._.length !== 2 || Object.keys(args).some((key) => key !== "_")) throw new Error("Usage: studioops-self-update recover <operation-id>");
+    console.log(JSON.stringify(await reconcileRuntimeOperation(args._[1]))); return;
+  }
   if (args.help || args._[0] === "help") {
     console.log(`StudioOps Self Update
 
 Usage:
   studioops-self-update --plan
+  studioops-self-update recover <operation-id>
   studioops-self-update
   studioops-self-update --branch main --remote origin
   studioops-self-update --task task_101 --notify
