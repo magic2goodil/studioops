@@ -426,7 +426,12 @@ export function evaluateLifecycleTransition(command = {}, aggregate = {}, contex
     actorType === actor.actorType
     && (role === actor.role || (role === "assigned-reviewer" && actor.role === assignedRole))
   ));
-  if (!actorAllowed) throw new Error(`Actor type ${actor.actorType} and role ${actor.role} cannot perform ${action}.`);
+  const workerCannotRejectUserReview = action === "request_changes"
+    && aggregate.status === "user_review"
+    && actor.actorType === "worker";
+  if (!actorAllowed || workerCannotRejectUserReview) {
+    throw new Error(`Actor type ${actor.actorType} and role ${actor.role} cannot perform ${action}.`);
+  }
   if (ruleValue.assignment === "required" && actor.role !== assignedRole) {
     throw new Error(`Lifecycle actor ${actor.role} is not assigned to task ${taskId}.`);
   }

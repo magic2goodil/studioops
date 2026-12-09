@@ -2462,6 +2462,46 @@ function pendingProtectedHandoff(projectPlan) {
   };
 }
 
+async function verifyHandoffSourceBindings(repoPath, tasks, handoff, candidateRefs, options = {}) {
+  const gitOptions = { ...options, allowFailure: true };
+  const candidate = `${handoff.commit}^{commit}`;
+  const candidateExists = () => git(repoPath, ["cat-file", "-e", candidate], gitOptions);
+  let available = await candidateExists();
+  for (const ref of candidateRefs) {
+    if (available.ok) break;
+    await git(repoPath, ["fetch", qaRemoteTarget(options), ref], gitOptions);
+    available = await candidateExists();
+  }
+  if (!available.ok) {
+    return { blocker: `Could not retrieve immutable QA candidate ${handoff.commit} to verify the recorded source.` };
+  }
+
+  const invalid = [];
+  for (const task of tasks) {
+    const check = () => git(
+      repoPath,
+      ["merge-base", "--is-ancestor", task.integrationSourceHeadSha.toLowerCase(), handoff.commit],
+      gitOptions,
+    );
+    let ancestry = await check();
+    const sourceRef = taskSourceRef(task);
+    if (!ancestry.ok && ancestry.error?.code !== 1 && sourceRef) {
+      await git(repoPath, ["fetch", qaRemoteTarget(options), sourceRef], gitOptions);
+      ancestry = await check();
+    }
+    if (ancestry.ok) continue;
+    if (ancestry.error?.code !== 1) {
+      return { blocker: `Could not verify the immutable source for ${task.id} against QA candidate ${handoff.commit}.` };
+    }
+    const graph = await git(repoPath, ["rev-parse", "--is-shallow-repository"], gitOptions);
+    if (!graph.ok || graph.stdout.trim() !== "false") {
+      return { blocker: `Could not attest source ancestry for ${task.id} from an incomplete Git history.` };
+    }
+    invalid.push(task);
+  }
+  return { invalid };
+}
+
 async function verifyMergedIntegrationTarget(repoPath, projectPlan, pr, options = {}) {
   const mergeCommit = String(pr?.mergeCommit?.oid || "").trim().toLowerCase();
   if (!/^[a-f0-9]{40}$|^[a-f0-9]{64}$/.test(mergeCommit)) {
@@ -2552,7 +2592,6 @@ async function inspectPendingProtectedHandoff(repoPath, projectPlan, handoff, op
     return {
       status: "candidate_drift",
       blocker: `Recorded integration PR ${handoff.prUrl} does not match the candidate branch PR ${inspectedPr.url || `#${inspectedPr.number || "unknown"}`}.`,
-      pr: inspectedPr,
     };
   }
   if (inspectedPr.headRefOid !== handoff.commit) {
@@ -2588,22 +2627,44 @@ async function inspectPendingProtectedHandoff(repoPath, projectPlan, handoff, op
   const changedSources = projectPlan.tasks.filter((task) => (
     task.integrationSourceHeadSha
     && task.expectedHeadSha
-    && task.integrationSourceHeadSha !== task.expectedHeadSha
+    && (task.integrationSourceHeadSha.toLowerCase() !== task.expectedHeadSha.toLowerCase()
+      || task.integrationSourceCandidateCycle !== task.candidateCycle)
   ));
-  const missingSourceSnapshots = projectPlan.tasks.filter((task) => !task.integrationSourceHeadSha);
-  if (inspectedPr.workflowStatus !== "merged" && changedSources.length) {
-    if (missingSourceSnapshots.length) {
-      return {
-        status: "candidate_drift",
-        blocker: `Newly reviewed source evidence is available, but the previous handoff lacks immutable source snapshots for ${missingSourceSnapshots.map((task) => task.id).join(", ")}. StudioOps will not replace the open PR without auditable evidence.`,
-        pr: inspectedPr,
-      };
-    }
-    const changedSummary = changedSources
-      .map((task) => `${task.id} ${task.integrationSourceHeadSha} -> ${task.expectedHeadSha}`)
-      .join(", ");
-    const reason = `StudioOps is superseding this immutable QA candidate because newly reviewed source evidence replaced the prior handoff: ${changedSummary}. The old candidate remains recorded on each affected task.`;
-    const closed = String(inspectedPr.state || "").toUpperCase() === "CLOSED"
+  const missingSourceSnapshots = projectPlan.tasks.filter((task) => (
+    !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(task.integrationSourceHeadSha)
+    || !Number.isSafeInteger(task.integrationSourceCandidateCycle)
+    || task.integrationSourceCandidateCycle < 1
+  ));
+  if (missingSourceSnapshots.length) {
+    return {
+      status: "stale_integration_authority",
+      blocker: `The protected QA handoff lacks immutable source snapshots for ${missingSourceSnapshots.map((task) => task.id).join(", ")}. StudioOps will not reuse it or create owner QA authority.`,
+      pr: inspectedPr,
+    };
+  }
+  const candidateRef = `refs/heads/${handoff.branch}`;
+  const candidateRefs = remoteCandidate.head ? [candidateRef] : [];
+  const prNumber = Number(inspectedPr.number || 0);
+  if (Number.isSafeInteger(prNumber) && prNumber > 0) candidateRefs.push(`refs/pull/${prNumber}/head`);
+  const sourceBindings = changedSources.length
+    ? { invalid: [] }
+    : await verifyHandoffSourceBindings(repoPath, projectPlan.tasks, handoff, candidateRefs, options);
+  if (sourceBindings.blocker) {
+    return { status: "stale_integration_authority", blocker: sourceBindings.blocker, pr: inspectedPr };
+  }
+  if (changedSources.length || sourceBindings.invalid.length) {
+    const changedSummary = changedSources.length
+      ? changedSources
+          .map((task) => `${task.id} ${task.integrationSourceHeadSha} (cycle ${task.integrationSourceCandidateCycle}) -> ${task.expectedHeadSha} (cycle ${task.candidateCycle})`)
+          .join(", ")
+      : sourceBindings.invalid
+          .map((task) => `${task.id} ${task.integrationSourceHeadSha} is not contained by ${handoff.commit}`)
+          .join(", ");
+    const reason = `StudioOps detected stale integration authority and is superseding this immutable QA candidate because its source binding no longer proves the current reviewed source: ${changedSummary}. The old candidate remains recorded on each affected task.`;
+    const observedPrState = String(inspectedPr.state || "").toUpperCase();
+    const prIsTerminal = ["CLOSED", "MERGED"].includes(observedPrState);
+    const supersededPrState = prIsTerminal ? observedPrState : "CLOSED";
+    const closed = prIsTerminal
       ? { ok: true, pr: inspectedPr, output: "" }
       : await closeIntegrationPr(repoPath, projectPlan, inspectedPr, reason, options);
     if (!closed.ok) {
@@ -2616,24 +2677,26 @@ async function inspectPendingProtectedHandoff(repoPath, projectPlan, handoff, op
     let cleanup = { ok: true, output: "" };
     if (remoteCandidate.head) {
       await guardQaExternalMutation(repoPath, projectPlan, options, "delete_superseded_candidate_branch");
-      cleanup = await git(repoPath, ["push", qaRemoteTarget(options), `:refs/heads/${handoff.branch}`], {
-        ...options,
-        allowFailure: true,
-      });
+      cleanup = await git(
+        repoPath,
+        ["push", `--force-with-lease=${candidateRef}:${handoff.commit}`, qaRemoteTarget(options), `:${candidateRef}`],
+        { ...options, allowFailure: true },
+      );
     }
     return {
       status: "superseded",
       blocker: "",
       pr: {
         ...inspectedPr,
-        state: "CLOSED",
+        state: supersededPrState,
       },
       supersededHandoff: {
+        reasonCode: "stale_integration_authority",
         candidateBranch: handoff.branch,
         candidateCommit: handoff.commit,
         prUrl: handoff.prUrl,
         prNumber: Number(inspectedPr.number || 0),
-        prState: "CLOSED",
+        prState: supersededPrState,
         workflowStatus: inspectedPr.workflowStatus,
         checkState: inspectedPr.checkState,
         reviewDecision: inspectedPr.reviewDecision || "",
@@ -2674,10 +2737,11 @@ async function inspectPendingProtectedHandoff(repoPath, projectPlan, handoff, op
   let cleanup = { ok: true, output: "" };
   if (remoteCandidate.head) {
     await guardQaExternalMutation(repoPath, projectPlan, options, "delete_merged_candidate_branch");
-    cleanup = await git(repoPath, ["push", qaRemoteTarget(options), `:refs/heads/${handoff.branch}`], {
-      ...options,
-      allowFailure: true,
-    });
+    cleanup = await git(
+      repoPath,
+      ["push", `--force-with-lease=${candidateRef}:${handoff.commit}`, qaRemoteTarget(options), `:${candidateRef}`],
+      { ...options, allowFailure: true },
+    );
   }
   return {
     status: "merged",
@@ -2943,8 +3007,8 @@ async function integrateProject(projectPlan, options = {}) {
           status: "merged",
           source: sourceLabel(task),
           sourceRef: taskSourceRef(task),
-          headSha: task.expectedHeadSha,
-          candidateCycle: task.candidateCycle,
+          headSha: task.integrationSourceHeadSha,
+          candidateCycle: task.integrationSourceCandidateCycle,
           reviews: task.reviews,
           output: `Verified merged integration PR ${result.integrationPr?.url || ""} on protected target ${candidatePlan.integrationBranch} at ${preparedHead}.`,
         };
@@ -3476,13 +3540,14 @@ export function qaResultFingerprint(projectResult, taskResult) {
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
-function taskPatchForResult(projectResult, taskResult, now, reportFingerprint) {
+function taskPatchForResult(task, projectResult, taskResult, now, reportFingerprint) {
   const remediationStatuses = new Set([
     "checks_failed",
     "changes_requested",
     "candidate_drift",
     "candidate_publish_failed",
     "candidate_supersession_failed",
+    "stale_integration_authority",
   ]);
   const integrationStatus = remediationStatuses.has(taskResult.status)
     ? "blocked"
@@ -3495,6 +3560,17 @@ function taskPatchForResult(projectResult, taskResult, now, reportFingerprint) {
     || projectResult.integrationCandidateBranch
     || projectResult.integrationPr,
   );
+  const sameProtectedHandoff = protectedHandoff
+    && Boolean(projectResult.integrationCandidateCommit)
+    && String(task.integrationCandidateCommit || "").toLowerCase() === projectResult.integrationCandidateCommit
+    && task.integrationCandidateBranch === projectResult.integrationCandidateBranch
+    && task.integrationPrUrl === projectResult.integrationPr?.url;
+  const retainUnresolvedHandoff = Boolean(task.integrationCandidateBranch
+    && task.integrationCandidateCommit
+    && task.integrationPrUrl
+    && !projectResult.integrationCandidateCommit
+    && taskResult.status !== "ready"
+    && !projectResult.supersededHandoff?.taskIds?.includes(task.id));
   const assignedAgentRole = taskResult.status === "ready"
     ? "owner"
     : ["pr_waiting", "pr_merged", "validation_sandbox_unavailable", "authentication_failed"].includes(taskResult.status)
@@ -3504,23 +3580,27 @@ function taskPatchForResult(projectResult, taskResult, now, reportFingerprint) {
         : "builder";
   return {
     integrationStatus,
-    integrationBranch: projectResult.integrationBranch,
-    integrationBranchUrl: projectResult.integrationBranchUrl,
-    integrationCommit: taskResult.status === "ready" || protectedHandoff ? projectResult.commit : "",
-    integrationCandidateBranch: projectResult.integrationCandidateBranch || "",
-    integrationCandidateCommit: projectResult.integrationCandidateCommit || "",
-    integrationPrUrl: projectResult.integrationPr?.url || "",
-    integrationPrNumber: Number(projectResult.integrationPr?.number || 0),
-    integrationPrState: projectResult.integrationPr?.state || "",
-    integrationPrHeadSha: projectResult.integrationPr?.headRefOid || "",
-    integrationPrMergeState: projectResult.integrationPr?.mergeStateStatus || "",
-    integrationPrReviewDecision: projectResult.integrationPr?.reviewDecision || "",
-    integrationMergeCommit: projectResult.integrationMergeCommit || "",
     integrationCheckState: projectResult.integrationCheckState || null,
     integrationBlocker: projectResult.integrationBlocker || "",
-    integrationSourceHeadSha: protectedHandoff ? taskResult.headSha || "" : "",
-    integrationSourceCandidateCycle: protectedHandoff ? Number(taskResult.candidateCycle || 0) : 0,
-    integrationSource: taskResult.source || "",
+    ...(retainUnresolvedHandoff ? {} : {
+      integrationBranch: projectResult.integrationBranch,
+      integrationBranchUrl: projectResult.integrationBranchUrl,
+      integrationCommit: taskResult.status === "ready" || protectedHandoff ? projectResult.commit : "",
+      integrationCandidateBranch: projectResult.integrationCandidateBranch || "",
+      integrationCandidateCommit: projectResult.integrationCandidateCommit || "",
+      integrationPrUrl: projectResult.integrationPr?.url || "",
+      integrationPrNumber: Number(projectResult.integrationPr?.number || 0),
+      integrationPrState: projectResult.integrationPr?.state || "",
+      integrationPrHeadSha: projectResult.integrationPr?.headRefOid || "",
+      integrationPrMergeState: projectResult.integrationPr?.mergeStateStatus || "",
+      integrationPrReviewDecision: projectResult.integrationPr?.reviewDecision || "",
+      integrationMergeCommit: projectResult.integrationMergeCommit || "",
+      ...(sameProtectedHandoff ? {} : {
+        integrationSourceHeadSha: protectedHandoff ? taskResult.headSha || "" : "",
+        integrationSourceCandidateCycle: protectedHandoff ? Number(taskResult.candidateCycle || 0) : 0,
+      }),
+      integrationSource: taskResult.source || "",
+    }),
     integrationWorkspacePath: projectResult.workspacePath || "",
     integrationWorkspaceStrategy: projectResult.workspaceStrategy || "",
     localQaPreview: projectResult.localQaPreview || null,
@@ -3614,7 +3694,7 @@ async function recordProjectResult(projectResult, projectPlan = null, claim = nu
       }
       const reportFingerprint = qaResultFingerprint(projectResult, taskResult);
       const reportChanged = task.integrationReportFingerprint !== reportFingerprint;
-      Object.assign(task, taskPatchForResult(projectResult, taskResult, now, reportFingerprint));
+      Object.assign(task, taskPatchForResult(task, projectResult, taskResult, now, reportFingerprint));
       task.updatedAt = now;
       if (reportChanged) {
         state.comments.push({
