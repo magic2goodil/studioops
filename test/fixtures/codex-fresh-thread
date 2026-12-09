@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+if [ "$1" = "--version" ]; then
+  printf '%s\n' 'codex-cli fixture'
+  exit 0
+fi
+test "$1" = exec
+printf '%s\n' "$@" >> "$STUDIOOPS_DATA_DIR/sdk-exec-argv"
+cat >/dev/null
+for arg in "$@"; do
+  if [ "$arg" = resume ]; then
+    printf '%s\n' '{"type":"error","message":"thread-store conflict: the inherited chat already has an active writer"}'
+    exit 1
+  fi
+done
+printf '%s\n' '{"type":"thread.started","thread_id":"new-fixture-chat"}'
+printf '%s\n' '{"type":"turn.failed","error":{"message":"fixture turn ended after linking"}}'

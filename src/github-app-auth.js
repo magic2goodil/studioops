@@ -399,7 +399,7 @@ function quoteGitConfigParameter(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
 
-function appendGitConfigParameters(existing, entries) {
+export function appendGitConfigParameters(existing, entries) {
   const rendered = entries.map(([key, value]) => quoteGitConfigParameter(`${key}=${value}`)).join(" ");
   return [existing, rendered].filter(Boolean).join(" ");
 }

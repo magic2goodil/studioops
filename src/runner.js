@@ -1,4 +1,4 @@
-import { mutateNativeWorkspaceState } from "./state-database.js";
+import { mutateNativeWorkspaceState, withStateDatabaseRead } from "./state-database.js";
 import { createWriteStream, existsSync } from "node:fs";
 import { chmod, mkdir, readFile, readdir, rm, lstat, stat, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
@@ -12,6 +12,7 @@ import {
   createSecretRedactor,
   formatGitHubAppAuthForLog,
   formatGitHubAppAuthForPrompt,
+  appendGitConfigParameters,
   githubAppAuthEnv,
   githubAppAuthSecrets,
   parseGitHubRepoUrl,
@@ -99,6 +100,7 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_CODEX_BINS = [
   "/Applications/ChatGPT.app/Contents/Resources/codex",
   "/Applications/Codex.app/Contents/Resources/codex",
+  "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
 ];
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const RUN_OUTPUT_DIR = path.join(DATA_DIR, "run-outputs");
@@ -438,11 +440,44 @@ export async function readPrePushValidationAttestation(run = {}, repoPath, root 
   };
 }
 
-async function resolveGitExecutable(searchPath = DEFAULT_RUNNER_PATH) {
-  const { stdout } = await execFileAsync("/bin/sh", ["-c", "command -v git"], {
-    env: { ...process.env, PATH: searchPath },
-  });
-  const executable = String(stdout || "").trim();
+function cleanupGitCapabilityError() {
+  const error = new Error("Workspace cleanup requires Git with worktree remove support; no cleanup was claimed.");
+  error.code = "WORKSPACE_CLEANUP_GIT_UNSUPPORTED";
+  return error;
+}
+
+async function supportsWorktreeRemoval(git) {
+  let output;
+  try {
+    const result = await git(["worktree", "-h"], {
+      env: { ...process.env, LC_ALL: "C" }, timeout: 5000, maxBuffer: 64 * 1024,
+    });
+    output = `${result.stdout || ""}\n${result.stderr || ""}`;
+  } catch (error) {
+    // Git help normally exits 129; checking a version string alone would not
+    // establish that this executable actually provides the required command.
+    if (error.code !== 129) return false;
+    output = `${error.stdout || ""}\n${error.stderr || ""}`;
+  }
+  return /\bgit worktree remove(?:\s|$)/.test(output);
+}
+
+async function resolveGitExecutable(searchPath = DEFAULT_RUNNER_PATH, { worktreeRemove = false } = {}) {
+  let executable = "";
+  try {
+    const { stdout } = await execFileAsync("/bin/sh", ["-c", "command -v git"], {
+      env: { ...process.env, PATH: searchPath },
+    });
+    executable = String(stdout || "").trim();
+  } catch (error) {
+    if (!worktreeRemove) throw error;
+  }
+  if (worktreeRemove) {
+    for (const candidate of new Set([executable, "/usr/bin/git"].filter(path.isAbsolute))) {
+      if (await supportsWorktreeRemoval((args, options) => execFileAsync(candidate, args, options))) return candidate;
+    }
+    throw cleanupGitCapabilityError();
+  }
   if (!path.isAbsolute(executable)) {
     throw new Error("StudioOps could not resolve an absolute git executable for validation-hook enforcement.");
   }
@@ -474,14 +509,15 @@ async function installPrePushValidationHook(run, log, input = {}) {
 
 export function withGitHooksEnv(env, hooksPath) {
   if (!hooksPath) return env;
-  const count = Math.max(0, Number(env.GIT_CONFIG_COUNT || 0));
   const wrapperDirectory = path.join(hooksPath, "bin");
   return {
     ...env,
     PATH: [wrapperDirectory, env.PATH || ""].filter(Boolean).join(path.delimiter),
-    GIT_CONFIG_COUNT: String(count + 1),
-    [`GIT_CONFIG_KEY_${count}`]: "core.hooksPath",
-    [`GIT_CONFIG_VALUE_${count}`]: hooksPath,
+    // Login shells can replace PATH. Older Git versions still honor this
+    // configuration when they do not recognize GIT_CONFIG_COUNT.
+    GIT_CONFIG_PARAMETERS: appendGitConfigParameters(env.GIT_CONFIG_PARAMETERS, [
+      ["core.hooksPath", hooksPath],
+    ]),
   };
 }
 
@@ -586,6 +622,29 @@ async function removeClaimedWorkspace(run, input, workspaceRoot) {
   throw new Error("unexpected_workspace_strategy");
 }
 
+async function finishWorkspaceCleanupReport(report, input, dataPath, workspaceRoot, sameVolume, startedMs) {
+  report.after = {
+    data: await diskReport(dataPath, input),
+    workspace: await diskReport(workspaceRoot, input),
+  };
+  report.actualAvailableByteDelta = Math.max(0, report.after.data.availableBytes - report.initial.data.availableBytes)
+    + (sameVolume ? 0 : Math.max(0, report.after.workspace.availableBytes - report.initial.workspace.availableBytes));
+  const dataShortfall = diskShortfall(report.after.data);
+  const workspaceShortfall = diskShortfall(report.after.workspace);
+  report.remainingShortfall = {
+    pressure: dataShortfall.pressure || workspaceShortfall.pressure,
+    bytes: Math.max(dataShortfall.bytes, sameVolume ? 0 : workspaceShortfall.bytes),
+    percentPoints: Math.max(dataShortfall.percentPoints, sameVolume ? 0 : workspaceShortfall.percentPoints),
+    data: dataShortfall,
+    workspace: workspaceShortfall,
+  };
+  report.selectedCount = report.selected.length;
+  report.skippedCount = report.skipped.length + Number(report.selection.excludedCount || 0);
+  report.failureCount = report.failures.length;
+  report.durationMs = Date.now() - startedMs;
+  return report;
+}
+
 export async function runWorkspaceCleanup(input = {}) {
   const startedMs = Date.now();
   const workspaceRoot = path.resolve(input.workspaceRoot || DEFAULT_WORKSPACE_ROOT);
@@ -671,13 +730,40 @@ export async function runWorkspaceCleanup(input = {}) {
     nowMs,
   });
   const discoveredSnapshots = Array.isArray(snapshots) ? snapshots : snapshots.candidates || [];
+  let cleanupGit = input.git;
   const verifiedWorkspaceBytes = {};
+  const workspaceMeasurementBindings = {};
   for (const snapshot of discoveredSnapshots) {
+    const measuredRun = state.runs?.find((run) => run.id === snapshot.runId);
+    const project = state.projects?.find((item) => item.id === measuredRun?.projectId || item.key === measuredRun?.projectKey);
+    const binding = {
+      workspacePath: snapshot.workspacePath,
+      workspaceStrategy: snapshot.workspaceStrategy || measuredRun?.workspaceStrategy,
+      projectId: measuredRun?.projectId || snapshot.projectId || "",
+      sourceRepoPath: project?.repoPath || measuredRun?.sourceRepoPath || "",
+    };
     try {
       const measured = await logicalWorkspaceBytes(snapshot.workspacePath);
       verifiedWorkspaceBytes[snapshot.runId] = measured.bytes;
+      workspaceMeasurementBindings[snapshot.runId] = binding;
     } catch (error) {
       report.skipped.push({ runId: snapshot.runId, reason: safeCleanupError(error) });
+    }
+  }
+  // The fresh claim is restricted to these measured identities. New or changed
+  // worktrees cannot enter a clone-only batch after this capability decision.
+  if (Object.values(workspaceMeasurementBindings).some((binding) => binding.workspaceStrategy === "worktree")) {
+    try {
+      if (cleanupGit) {
+        if (!await supportsWorktreeRemoval(cleanupGit)) throw cleanupGitCapabilityError();
+      } else {
+        const executable = await resolveGitExecutable(input.path || DEFAULT_RUNNER_PATH, { worktreeRemove: true });
+        cleanupGit = (args, options) => execFileAsync(executable, args, options);
+      }
+    } catch (error) {
+      if (error.code !== "WORKSPACE_CLEANUP_GIT_UNSUPPORTED") throw error;
+      report.failures.push({ runId: "", code: error.code, error: safeCleanupError(error) });
+      return finishWorkspaceCleanupReport(report, input, dataPath, workspaceRoot, sameVolume, startedMs);
     }
   }
   const claim = await (input.claimRunWorkspaceCandidates
@@ -689,6 +775,7 @@ export async function runWorkspaceCleanup(input = {}) {
     pressure,
     pressureReason: pressure ? "disk_pressure" : "scheduled_sweep",
     verifiedWorkspaceBytes,
+    workspaceMeasurementBindings,
     limit: WORKSPACE_CLEANUP_LIMIT,
     nowMs,
   });
@@ -696,7 +783,7 @@ export async function runWorkspaceCleanup(input = {}) {
   for (const run of claim.candidates || []) {
     const claimStartedBytes = verifiedWorkspaceBytes[run.id] ?? 0;
     try {
-      await removeClaimedWorkspace(run, { ...input, state }, workspaceRoot);
+      await removeClaimedWorkspace(run, { ...input, state, git: cleanupGit }, workspaceRoot);
       await (input.finalizeRunWorkspaceCleanup
         || (input.state ? (runId, args) => finalizeRunWorkspaceCleanupInState(input.state, runId, args) : finalizeRunWorkspaceCleanup))(run.id, {
         ...input,
@@ -721,26 +808,7 @@ export async function runWorkspaceCleanup(input = {}) {
       report.failures.push({ runId: run.id, error: message });
     }
   }
-  report.after = {
-    data: await diskReport(dataPath, input),
-    workspace: await diskReport(workspaceRoot, input),
-  };
-  report.actualAvailableByteDelta = Math.max(0, report.after.data.availableBytes - report.initial.data.availableBytes)
-    + (sameVolume ? 0 : Math.max(0, report.after.workspace.availableBytes - report.initial.workspace.availableBytes));
-  const dataShortfall = diskShortfall(report.after.data);
-  const workspaceShortfall = diskShortfall(report.after.workspace);
-  report.remainingShortfall = {
-    pressure: dataShortfall.pressure || workspaceShortfall.pressure,
-    bytes: Math.max(dataShortfall.bytes, sameVolume ? 0 : workspaceShortfall.bytes),
-    percentPoints: Math.max(dataShortfall.percentPoints, sameVolume ? 0 : workspaceShortfall.percentPoints),
-    data: dataShortfall,
-    workspace: workspaceShortfall,
-  };
-  report.selectedCount = report.selected.length;
-  report.skippedCount = report.skipped.length + Number(report.selection.excludedCount || 0);
-  report.failureCount = report.failures.length;
-  report.durationMs = Date.now() - startedMs;
-  return report;
+  return finishWorkspaceCleanupReport(report, input, dataPath, workspaceRoot, sameVolume, startedMs);
 }
 
 function nextId(items, prefix) {
@@ -907,6 +975,7 @@ export function queuedRunExecutionBlocker(state, run, input = {}) {
   const project = findProject(state, run.projectId);
   if (!projectAllowed(run, project, input)) return "project_filter";
   const task = findTask(state, run.taskId);
+  if (task?.workerHandoffBlock) return "worker_handoff_blocked";
   if (task?.budgetPause?.runId) return "budget_pause";
   if (state.meta?.operatorPause?.active && !input.ignoreOperatorPause) return "operator_pause";
   if (project?.automationCircuit?.state === "open") return "project_circuit_open";
@@ -1836,6 +1905,7 @@ Automation rules:
 - Do not commit secrets, tokens, .env files, private user data, or unrelated changes.
 - If you discover necessary follow-up work, add it to StudioOps with \`node ${missionControlCli} add-task ...\`, including user story and acceptance criteria.
 - Keep code edits inside the repository path for this run. If it differs from the source repository path, you are in an isolated workspace; do not edit the source checkout directly.
+- Continue from the current task evidence and committed workspace. Avoid redoing work already recorded as complete.
 - Keep edits inside the work lane and file scope unless the task comment explicitly authorizes expanding scope.
 - When implementation/review work is ready, update the task and leave a clear StudioOps comment with changed files, validation, known gaps, branch/PR, and next review step.
 - If blocked, add a StudioOps comment explaining the blocker and set the task to an appropriate blocked/needs_changes state.
@@ -2000,9 +2070,9 @@ function applyBudgetExceededToTask(task, run, now) {
   task.updatedAt = now;
 }
 
-function preserveBudgetTelemetryOnTask(state, task, run, now) {
+function preserveBudgetTelemetryOnTask(state, task, run, now, { workerBlocked = false } = {}) {
   if (!task) return;
-  const pausedTasks = run.group === "architect"
+  const pausedTasks = run.group === "architect" && !workerBlocked
     ? [task, ...(state.tasks || []).filter((candidate) => (
       (task.architectureDecisionTaskIds || []).includes(candidate.id)
     ))]
@@ -2011,7 +2081,7 @@ function preserveBudgetTelemetryOnTask(state, task, run, now) {
     pausedTask.budgetTelemetry = {
       ...run.costTelemetry,
       runId: run.id,
-      disposition: "handoff_preserved",
+      disposition: workerBlocked ? "worker_blocked" : "handoff_preserved",
       continuationStopped: true,
       recordedAt: now,
     };
@@ -2020,7 +2090,8 @@ function preserveBudgetTelemetryOnTask(state, task, run, now) {
       reason: run.exitCode,
       resumeStatus: pausedTask.status,
       pausedAt: now,
-      message: "Automatic continuation is paused pending owner review of the preserved handoff.",
+      message: workerBlocked ? "Automatic continuation is paused pending resolution of the worker's block and budget review."
+        : "Automatic continuation is paused pending owner review of the preserved handoff.",
     };
     pausedTask.updatedAt = now;
   }
@@ -2215,25 +2286,32 @@ async function persistFailureClaim(run, claim) {
   }, { operationName: "runner.persist_failure_attempt_claim" });
 }
 
-async function denyPaidFailureAttempt(run, claim) {
-  const now = new Date().toISOString();
-  await mutateState(async (state) => {
+export function denyPaidFailureAttemptInState(state, run, claim, now = new Date().toISOString()) {
     const liveRun = (state.runs || []).find((item) => item.id === run.id);
     const task = findTask(state, run.taskId);
-    if (liveRun?.status === "running") {
+    if (liveRun?.status !== "running") return false;
+    {
       liveRun.status = "cancelled";
       liveRun.exitCode = claim.reason === "backoff" ? "failure_backoff" : "failure_circuit_open";
       liveRun.attemptConsumed = false;
       liveRun.completedAt = now;
       liveRun.updatedAt = now;
+      liveRun.failureAttemptDenial = { reason: claim.reason, incidentId: claim.incident.incidentId,
+        generation: claim.incident.generation, backoffUntil: claim.incident.backoffUntil || "" };
     }
     if (task) {
       const open = claim.incident.state === "open";
-      task.status = open ? "blocked" : restoreTaskStatusForRun(run, task);
-      task.assignedAgentRole = open ? "techops-reliability" : run.group === "reviewer" ? run.role : "builder";
-      task.retryNotBefore = claim.incident.backoffUntil || "";
-      task.automationCircuit = failureIncidentCompatibilityCircuit(claim.incident, { runId: run.id });
-      if (open) {
+      const held = Boolean(task.workerHandoffBlock);
+      task.status = open || held ? "blocked" : restoreTaskStatusForRun(run, task);
+      task.assignedAgentRole = held ? "owner" : open ? "techops-reliability" : run.group === "reviewer" ? run.role : "builder";
+      const priorBackoff = task.retryNotBefore || "";
+      const claimBackoff = claim.incident.backoffUntil || "";
+      task.retryNotBefore = held && priorBackoff && (!claimBackoff || !Number.isFinite(Date.parse(priorBackoff))
+        || Date.parse(priorBackoff) >= Date.parse(claimBackoff)) ? priorBackoff : claimBackoff;
+      // A held task can already have an unrelated blocker/circuit. The durable
+      // incident and the run's denial receipt retain this denial independently.
+      if (!held) task.automationCircuit = failureIncidentCompatibilityCircuit(claim.incident, { runId: run.id });
+      if (open && !held) {
         task.automationBlocker = {
           type: "failure_containment",
           reason: claim.reason,
@@ -2242,12 +2320,17 @@ async function denyPaidFailureAttempt(run, claim) {
           retryAt: "",
           blockedAt: now,
         };
-      } else {
+      } else if (!open && !held) {
         delete task.automationBlocker;
       }
       task.updatedAt = now;
     }
-  }, { operationName: "runner.deny_paid_failure_attempt" });
+    return true;
+}
+
+async function denyPaidFailureAttempt(run, claim) {
+  await mutateState(async (state) => denyPaidFailureAttemptInState(state, run, claim),
+    { operationName: "runner.deny_paid_failure_attempt" });
 }
 
 export async function claimCurrentFailureAttempt(run, input = {}) {
@@ -2461,11 +2544,16 @@ export function automationPauseReason(errorCode, notes) {
   return nonRetryableWorkspaceFailureReason(notes);
 }
 
-async function pauseTaskForAutomationConfig(run, reason, notes) {
+export async function pauseTaskForAutomationConfig(run, reason, notes, completed, input = {}) {
+  if (!completed || completed.completionObservedExisting || completed.status !== "failed" || completed.exitCode !== reason) return false;
   const now = new Date().toISOString();
-  await mutateState(async (state) => {
+  const mutate = input.state ? async (fn) => fn(input.state) : mutateState;
+  return mutate(async (state) => {
     state.events = state.events || [];
     const task = findTask(state, run.taskId);
+    const liveRun = (state.runs || []).find((item) => item.id === run.id);
+    if (!liveRun || liveRun.status !== "failed" || liveRun.exitCode !== reason
+      || liveRun.completedAt !== completed.completedAt || (task?.automationBlocker && task.automationBlocker.runId !== run.id)) return false;
     if (task) {
       const resumeStatus = task.status;
       task.status = "blocked";
@@ -2493,6 +2581,7 @@ async function pauseTaskForAutomationConfig(run, reason, notes) {
       message: `${run.id} paused after non-retryable workspace preparation failure: ${reason}`,
       createdAt: now,
     });
+    return true;
   }, { operationName: "runner.block_configuration" });
 }
 
@@ -2651,7 +2740,7 @@ export async function claimRuns(input = {}) {
       if (!RUNNABLE_STATUSES.has(run.status)) continue;
       const task = findTask(state, run.taskId);
       const executionBlocker = queuedRunExecutionBlocker(state, run, input);
-      if (["not_runner_group", "project_filter", "budget_pause", "operator_pause"].includes(executionBlocker)) {
+      if (["not_runner_group", "project_filter", "budget_pause", "operator_pause", "worker_handoff_blocked"].includes(executionBlocker)) {
         continue;
       }
       if (executionBlocker) {
@@ -2720,6 +2809,11 @@ export async function claimRuns(input = {}) {
       run.fileScope = Array.isArray(run.fileScope) && run.fileScope.length ? run.fileScope : profile.fileScope;
       run.fileScopeExplicit = run.fileScopeExplicit === true || profile.fileScopeExplicit;
       run.provider = normalizeProvider(input.provider || run.provider);
+      if (run.provider === "codex-sdk" && run.threadId) {
+        // Dispatch can carry a chat link for context. This run does not own it.
+        run.previousThreadId = run.threadId;
+        run.threadId = "";
+      }
       const executionPolicy = resolveExecutionPolicy(findTask(state, run.taskId) || {}, run, input);
       run.model = run.model || executionPolicy.model || input.model;
       run.modelTier = run.modelTier || executionPolicy.modelTier || "";
@@ -2790,9 +2884,13 @@ export async function completeRun(runId, input = {}) {
     if (input.expectedStatus && run.status !== input.expectedStatus) {
       throw new Error(`Run ${runId} changed from expected ${input.expectedStatus} to ${run.status}; completion was not applied.`);
     }
+    const task = findTask(state, run.taskId);
+    const deferredHandoffFailure = task?.workerHandoffBlock
+      && input.validationFailureWhileAttemptingHandoff === true && input.exitCode === "validation_evidence_missing"
+      ? "validation_evidence_missing" : "";
     const now = new Date().toISOString();
-    run.status = input.status || "completed";
-    run.exitCode = String(input.exitCode ?? "");
+    run.status = deferredHandoffFailure ? "completed" : input.status || "completed";
+    run.exitCode = deferredHandoffFailure ? "" : String(input.exitCode ?? "");
     run.completedAt = now;
     run.updatedAt = now;
     run.outputPath = input.outputPath || run.outputPath || "";
@@ -2800,12 +2898,13 @@ export async function completeRun(runId, input = {}) {
     run.notes = String(input.notes || run.notes || "").trim();
     if (input.impactPlan) run.impactPlan = structuredClone(input.impactPlan);
     if (input.contextEvidence) run.contextEvidence = structuredClone(input.contextEvidence);
+    if (deferredHandoffFailure) run.contextEvidence = { ...(run.contextEvidence || {}), deferredHandoffFailure };
     if (input.repositoryContext) run.repositoryContext = repositoryContextEvidence(input.repositoryContext);
     if (input.failureEvidenceConfiguration) run.failureEvidenceConfiguration = structuredClone(input.failureEvidenceConfiguration);
     if (/^[a-f0-9]{40}$/.test(input.executionCommitSha || "")) run.executionCommitSha = input.executionCommitSha;
     const budget = recordRunUsage(run, input.usage, now);
-    const task = findTask(state, run.taskId);
     let handoffFailure = "";
+    let workerBlocked = false;
     if (run.status === "completed") {
       const supersessionReason = reviewerRunSupersessionReason(run, task);
       if (supersessionReason) {
@@ -2814,6 +2913,14 @@ export async function completeRun(runId, input = {}) {
         run.attemptConsumed = false;
         const note = "Reviewer run ended after its candidate was superseded; no review outcome was required.";
         run.notes = run.notes ? `${run.notes}\n\n${note}` : note;
+      } else if (task?.workerHandoffBlock) {
+        workerBlocked = true;
+        task.status = "blocked";
+        run.completionDisposition = "worker_blocked";
+        run.neutralCompletionReason = "explicit_block_requires_resolution";
+        run.notes = [run.notes, "The worker left an explicit blocker; no delivery or architecture completion was inferred."].filter(Boolean).join("\n\n");
+        task.assignedAgentRole = "owner";
+        task.updatedAt = now;
       } else {
         handoffFailure = successfulHandoffFailure(state, run, task);
         if (handoffFailure) {
@@ -2831,11 +2938,13 @@ export async function completeRun(runId, input = {}) {
       run.exitCode = budget.rawContextExceeded
         ? "raw_context_budget_exceeded"
         : budget.tokenExceeded ? "effective_token_budget_exceeded" : "cost_budget_exceeded";
-      run.completionDisposition = "completed_over_budget";
-      run.notes = [run.notes, `StudioOps stopped automatic continuation because ${run.exitCode}; the valid handoff was preserved.`]
+      run.completionDisposition = workerBlocked ? "worker_blocked_over_budget" : "completed_over_budget";
+      run.notes = [run.notes, workerBlocked
+        ? `StudioOps stopped automatic continuation because ${run.exitCode}; the worker's explicit block remains unresolved.`
+        : `StudioOps stopped automatic continuation because ${run.exitCode}; the valid handoff was preserved.`]
         .filter(Boolean)
         .join("\n\n");
-      preserveBudgetTelemetryOnTask(state, task, run, now);
+      preserveBudgetTelemetryOnTask(state, task, run, now, { workerBlocked });
     }
 
     let failureDisposition = null;
@@ -2870,11 +2979,18 @@ export async function completeRun(runId, input = {}) {
         }
       } else {
         failureDisposition = applyFailedRunToTask(task, run, run.exitCode || run.notes || "runner_failed", now);
+        if (task?.workerHandoffBlock?.runIds?.includes(run.id)) {
+          task.status = "blocked";
+          task.assignedAgentRole = "owner";
+          failureDisposition.blocked = true;
+        }
       }
     }
 
     const neutralCompletion = run.status === "completed" && run.completionDisposition === "superseded";
-    const summary = neutralCompletion
+    const summary = workerBlocked
+      ? `${run.id} finished with an explicit blocker requiring resolution. Output: ${run.outputPath || "(not recorded)"}`
+      : neutralCompletion
       ? `${run.id} completed neutrally because its review candidate was superseded. Output: ${run.outputPath || "(not recorded)"}`
       : run.status === "completed"
         ? `${run.id} completed. Output: ${run.outputPath || "(not recorded)"}`
@@ -2923,6 +3039,11 @@ export async function completeRun(runId, input = {}) {
       liveRun.failureContainmentProbe = structuredClone(containment.probe);
       liveRun.updatedAt = now;
       const disposition = applyFailureContainmentToTask(task, liveRun, containment, now);
+      if (task?.workerHandoffBlock?.runIds?.includes(liveRun.id)) {
+        task.status = "blocked";
+        task.assignedAgentRole = "owner";
+        disposition.blocked = true;
+      }
       await appendTaskComment(
         state,
         liveRun,
@@ -2967,6 +3088,23 @@ export async function completeRun(runId, input = {}) {
   }
 }
 
+async function readRunHandoff(runId, state) {
+  if (state) {
+    const run = (state.runs || []).find((item) => item.id === runId);
+    return { run, task: run ? findTask(state, run.taskId) : null };
+  }
+  return withStateDatabaseRead((db) => {
+    const row = db.prepare("SELECT r.payload AS run, t.payload AS task FROM runs r LEFT JOIN tasks t ON t.id = r.task_id WHERE r.id = ?").get(runId);
+    return { run: row?.run ? JSON.parse(row.run) : null, task: row?.task ? JSON.parse(row.task) : null };
+  });
+}
+
+export async function observedDeniedFailureRun(runId, input = {}) {
+  const current = (await readRunHandoff(runId, input.state)).run;
+  if (!current) throw new Error(`Unknown run: ${runId}`);
+  return structuredClone(current);
+}
+
 export async function completeRunAfterExecution(run, input, executionRun = run) {
   input = {
     ...input,
@@ -2974,6 +3112,21 @@ export async function completeRunAfterExecution(run, input, executionRun = run) 
     executionCommitSha: executionRun.executionCommitSha,
     failureEvidenceConfiguration: input.failureEvidenceConfiguration || executionRun.failureEvidenceConfiguration,
   };
+  const current = await readRunHandoff(run.id, input.state);
+  const currentRun = current.run;
+  if (!currentRun) throw new Error(`Unknown run: ${run.id}`);
+  if (currentRun.status !== "running") return { ...structuredClone(currentRun), completionObservedExisting: true };
+  const completeRunning = async (completion) => {
+    try { return await completeRun(run.id, { ...completion, expectedStatus: "running" }); }
+    catch (error) {
+      const terminal = (await readRunHandoff(run.id, input.state)).run;
+      if (terminal && ["completed", "failed", "cancelled"].includes(terminal.status)) {
+        return { ...structuredClone(terminal), completionObservedExisting: true };
+      }
+      throw error;
+    }
+  };
+  if (current.task?.workerHandoffBlock) return completeRunning(input);
   let preserveBuilderReviewCycle = false;
   if (input.status === "completed" && run.workflowMode === "local" && run.group === "builder") {
     try {
@@ -3000,7 +3153,8 @@ export async function completeRunAfterExecution(run, input, executionRun = run) 
       const mutate = input.state ? async (mutator) => mutator(input.state) : mutateState;
       await mutate(async (state) => {
         const task = findTask(state, run.taskId);
-        if (!task) return;
+        const liveRun = (state.runs || []).find((item) => item.id === run.id);
+        if (!task || liveRun?.status !== "running" || task.workerHandoffBlock) return;
         task.branchName = task.branchName || run.branchName || identity.branch;
         task.reviewSubjectSha = identity.commitSha;
         task.reviewSubjectCycle = cycle;
@@ -3016,7 +3170,7 @@ export async function completeRunAfterExecution(run, input, executionRun = run) 
         task.updatedAt = new Date().toISOString();
       });
     } catch (error) {
-      return completeRun(run.id, {
+      return completeRunning({
         ...input,
         status: "failed",
         exitCode: error.code || "local_candidate_materialization_failed",
@@ -3024,7 +3178,36 @@ export async function completeRunAfterExecution(run, input, executionRun = run) 
       });
     }
   }
-  return completeRun(run.id, { ...input, preserveBuilderReviewCycle });
+  return completeRunning({ ...input, preserveBuilderReviewCycle });
+}
+
+/** Recheck after workspace setup, before consuming a failure claim or launching a provider. */
+export async function stopHeldRunBeforeProviderStart(runId, input = {}) {
+  const observed = await readRunHandoff(runId, input.state);
+  if (!observed.run) throw new Error(`Unknown run: ${runId}`);
+  if (observed.run.status !== "running") return structuredClone(observed.run);
+  if (!observed.task?.workerHandoffBlock) return null;
+  const mutate = input.state ? async (fn) => fn(input.state) : mutateState;
+  return mutate(async (state) => {
+    const run = (state.runs || []).find((item) => item.id === runId);
+    if (!run) throw new Error(`Unknown run: ${runId}`);
+    if (run.status !== "running") return structuredClone(run);
+    const task = findTask(state, run.taskId);
+    if (!task?.workerHandoffBlock) return null;
+    const now = new Date().toISOString();
+    run.status = "cancelled";
+    run.exitCode = "worker_handoff_blocked_before_provider_start";
+    run.completedAt = now;
+    run.updatedAt = now;
+    // Provider execution did not start. Previously committed failure/prepaid
+    // claims remain attached and their cumulative ledgers remain unchanged.
+    run.attemptConsumed = false;
+    run.notes = [run.notes, "Provider launch was stopped after an explicit worker handoff block."].filter(Boolean).join("\n\n");
+    state.events ||= [];
+    state.events.push({ id: nextId(state.events, "event"), type: "run_cancelled", projectId: run.projectId,
+      taskId: run.taskId, runId: run.id, message: `${run.id} stopped before provider launch due to an explicit handoff block.`, createdAt: now });
+    return structuredClone(run);
+  }, { operationName: "runner.stop_held_before_provider" });
 }
 
 export async function reconcileStaleRuns(input = {}) {
@@ -3057,37 +3240,52 @@ export async function reconcileStaleRuns(input = {}) {
   return recovered;
 }
 
-async function persistRunThread(run, threadId) {
-  if (!threadId || run.threadId === threadId) return;
-  run.threadId = threadId;
-  await mutateState(async (state) => {
-    state.runs = state.runs || [];
-    state.tasks = state.tasks || [];
-    state.events = state.events || [];
-    const now = new Date().toISOString();
-    const liveRun = state.runs.find((item) => item.id === run.id);
-    if (liveRun) {
-      liveRun.threadId = threadId;
-      liveRun.updatedAt = now;
-    }
-    const task = state.tasks.find((item) => item.id === run.taskId);
-    if (task) {
-      if (run.group === "reviewer") {
-        task.reviewerThreadIds = { ...(task.reviewerThreadIds || {}), [run.role]: threadId };
-        task.reviewerThreadId = threadId;
-      }
-      else task.assignedThreadId = threadId;
+export function linkFreshRunThreadInState(state, run, threadId, now = new Date().toISOString()) {
+  const liveRun = (state.runs || []).find((item) => item.id === run.id);
+  const task = findTask(state, run.taskId);
+  const previousThreadId = run.previousThreadId || run.threadId || "";
+  if (liveRun?.status !== "running" || !run.startedAt || liveRun.startedAt !== run.startedAt
+    || liveRun.taskId !== run.taskId || liveRun.projectId !== run.projectId
+    || liveRun.role !== run.role || liveRun.group !== run.group || !task || task.projectId !== run.projectId
+    || task.workerHandoffBlock
+    || liveRun.reviewSubjectSha !== run.reviewSubjectSha || liveRun.candidateCycle !== run.candidateCycle
+    || (run.group === "reviewer" && (task.reviewSubjectSha !== run.reviewSubjectSha
+      || currentReviewCandidateCycle(task) !== run.candidateCycle))) {
+    throw new Error("The original running task or review candidate changed before its new chat could be linked.");
+  }
+  if (typeof threadId !== "string" || !/^[\w-]{1,128}$/.test(threadId) || threadId === previousThreadId
+    || (state.runs || []).some((other) => other.id !== run.id && other.threadId === threadId)) {
+    throw new Error("Codex did not return an independent chat for this run.");
+  }
+  if (liveRun.threadId === threadId && (liveRun.previousThreadId || "") === previousThreadId) return;
+  if ((liveRun.threadId || "") !== (run.threadId || "")
+    || (liveRun.previousThreadId || "") !== (run.previousThreadId || "")) {
+    throw new Error("The running task already has a different chat binding.");
+  }
+  liveRun.threadId = threadId;
+  if (previousThreadId) liveRun.previousThreadId = previousThreadId;
+  liveRun.updatedAt = now;
+  if (run.group === "reviewer") {
+    const roleThreadId = task.reviewerThreadIds?.[run.role] || "";
+    if (!roleThreadId || roleThreadId === previousThreadId) {
+      task.reviewerThreadIds = { ...task.reviewerThreadIds, [run.role]: threadId };
+      if (!task.reviewerThreadId || task.reviewerThreadId === previousThreadId) task.reviewerThreadId = threadId;
       task.updatedAt = now;
     }
-    state.events.push({
-      id: nextId(state.events, "event"),
-      type: "run_thread_linked",
-      projectId: run.projectId,
-      taskId: run.taskId,
-      message: `${run.id} linked to Codex thread ${threadId}`,
-      createdAt: now,
-    });
-  }, { operationName: "runner.persist_thread" });
+  } else if (!task.assignedThreadId) {
+    task.assignedThreadId = threadId;
+    task.updatedAt = now;
+  }
+  state.events ||= [];
+  state.events.push({
+    id: nextId(state.events, "event"),
+    type: "run_thread_linked",
+    projectId: run.projectId,
+    taskId: run.taskId,
+    runId: run.id,
+    message: `${run.id} linked to its own Codex thread ${threadId}`,
+    createdAt: now,
+  });
 }
 
 export function sdkThreadOptions(run, input = {}) {
@@ -3143,6 +3341,15 @@ async function runClaimedRunWithSdk(run, input = {}) {
   let usage = null;
   const discoveryArtifacts = [];
   let validationAttestation = null;
+  let validationFailureWhileAttemptingHandoff = false;
+  let linkedThreadId = "";
+  const previousThreadId = run.previousThreadId || run.threadId || "";
+  const linkThread = async (threadId) => {
+    if (!threadId || threadId === linkedThreadId) return;
+    if (linkedThreadId) throw new Error("Codex returned more than one chat for this run.");
+    await mutateState((state) => linkFreshRunThreadInState(state, run, threadId), { operationName: "runner.persist_thread" });
+    linkedThreadId = threadId;
+  };
   const outputGuardState = { cumulativeCommandOutputChars: 0 };
   const outputGuard = normalizeRunOutputGuard(input.outputGuard);
 
@@ -3159,26 +3366,24 @@ async function runClaimedRunWithSdk(run, input = {}) {
     log.write(`Reasoning: ${run.modelReasoningEffort || input.modelReasoningEffort || DEFAULT_EXECUTION_POLICY.reasoningEffort}\n`);
     authContext = run.group === "architect" ? null : await prepareRunAuth(run, input);
     log.write(githubWorkflowAuthForLog(run, authContext));
-    const workspace = await prepareRunWorkspace(run, input, log, authContext);
+    const workspace = await prepareRunWorkspace(run, previousThreadId ? { ...input, useWorkspaces: true } : input, log, authContext);
     executionRun = await withExecutionImpactPlan(withExecutionWorkspace(run, workspace));
     executionRun = await withRepositoryContext(executionRun, input.repositoryContext);
     executionRun.failureEvidenceConfiguration = failureExecutionConfiguration(executionRun, input);
     log.write(`Repository context: ${JSON.stringify(executionRun.repositoryContext)}\n`);
+    const stoppedBeforeClaim = await stopHeldRunBeforeProviderStart(run.id, input);
+    if (stoppedBeforeClaim) { status = stoppedBeforeClaim.status; return stoppedBeforeClaim; }
     const failureClaim = await claimCurrentFailureAttempt(executionRun, input);
     if (!failureClaim.admitted) {
-      status = "cancelled";
-      exitCode = failureClaim.reason === "backoff" ? "failure_backoff" : "failure_circuit_open";
+      const stopped = await observedDeniedFailureRun(run.id, input);
+      status = stopped.status;
+      exitCode = stopped.exitCode || "";
       log.write(`StudioOps skipped provider launch because ${failureClaim.reason} is active for ${failureClaim.incident.incidentId}.\n`);
-      return {
-        ...run,
-        status,
-        exitCode,
-        attemptConsumed: false,
-      };
+      return stopped;
     }
     const prompt = runnerPrompt(executionRun, executionRun.project, authContext);
     log.write(`Repo: ${executionRun.project.repoPath}\n`);
-    log.write(`Existing thread: ${run.threadId || "(new thread)"}\n`);
+    log.write(`Prior chat reference: ${previousThreadId || "(none)"}; starting an independent thread\n`);
     log.write(`Timeout: ${Math.round(timeoutMs / 1000)}s\n\n`);
 
     const { Codex } = await import("@openai/codex-sdk");
@@ -3188,9 +3393,9 @@ async function runClaimedRunWithSdk(run, input = {}) {
       gitHooksPath: executionRun.gitHooksPath,
     }, authContext));
     const options = sdkThreadOptions(executionRun, input);
-    const thread = run.threadId
-      ? codex.resumeThread(run.threadId, options)
-      : codex.startThread(options);
+    const thread = codex.startThread(options);
+    const stoppedBeforeLaunch = await stopHeldRunBeforeProviderStart(run.id, input);
+    if (stoppedBeforeLaunch) { status = stoppedBeforeLaunch.status; return stoppedBeforeLaunch; }
     const { events } = await thread.runStreamed(prompt, { signal: controller.signal });
 
     for await (const event of events) {
@@ -3218,7 +3423,7 @@ async function runClaimedRunWithSdk(run, input = {}) {
       }
       log.write(`${redactSecrets(JSON.stringify(observation.loggedEvent), githubAppAuthSecrets(authContext))}\n`);
       if (event.type === "thread.started") {
-        await persistRunThread(run, event.thread_id);
+        await linkThread(event.thread_id);
       } else if (event.type === "item.completed" && event.item?.type === "agent_message") {
         finalResponse = event.item.text || "";
       } else if (event.type === "turn.completed") {
@@ -3230,10 +3435,11 @@ async function runClaimedRunWithSdk(run, input = {}) {
       }
     }
 
-    if (thread.id) await persistRunThread(run, thread.id);
+    await linkThread(thread.id);
     notes = redactSecrets(finalResponse.trim(), githubAppAuthSecrets(authContext));
     await writeFile(lastMessagePath, notes, "utf8");
   } catch (error) {
+    controller.abort();
     status = "failed";
     notes = redactSecrets(error?.message || String(error), githubAppAuthSecrets(authContext));
     const outputGuardCode = [
@@ -3256,7 +3462,8 @@ async function runClaimedRunWithSdk(run, input = {}) {
     await cleanupGitHubAppAuth(authContext);
   }
 
-  if (status === "completed" && run.group === "builder" && run.workflowMode !== "local") {
+  if (status === "completed" && run.group === "builder" && run.workflowMode !== "local"
+    && !(await readRunHandoff(run.id, input.state)).task?.workerHandoffBlock) {
     try {
       validationAttestation = await readPrePushValidationAttestation(
         executionRun,
@@ -3266,6 +3473,7 @@ async function runClaimedRunWithSdk(run, input = {}) {
     } catch (error) {
       status = "failed";
       exitCode = "validation_evidence_missing";
+      validationFailureWhileAttemptingHandoff = true;
       notes = `${notes}\n\n${error.message}`.trim();
     }
   }
@@ -3279,9 +3487,10 @@ async function runClaimedRunWithSdk(run, input = {}) {
     usage,
     impactPlan: executionRun.impactPlan,
     contextEvidence: { discoveryArtifacts, validationAttestation },
+    validationFailureWhileAttemptingHandoff,
     workspaceRoot: input.workspaceRoot,
   }, executionRun);
-  if (pauseReason) await pauseTaskForAutomationConfig(run, pauseReason, notes);
+  if (pauseReason) await pauseTaskForAutomationConfig(run, pauseReason, notes, completed);
   return completed;
 }
 
@@ -3304,17 +3513,18 @@ async function runClaimedRunWithCli(run, input = {}) {
     executionRun = await withRepositoryContext(executionRun, input.repositoryContext);
     executionRun.failureEvidenceConfiguration = failureExecutionConfiguration(executionRun, input);
     log.write(`Repository context: ${JSON.stringify(executionRun.repositoryContext)}\n`);
+    const stoppedBeforeClaim = await stopHeldRunBeforeProviderStart(run.id, input);
+    if (stoppedBeforeClaim) {
+      log.end();
+      await cleanupGitHubAppAuth(authContext);
+      return stoppedBeforeClaim;
+    }
     const failureClaim = await claimCurrentFailureAttempt(executionRun, input);
     if (!failureClaim.admitted) {
       log.write(`StudioOps skipped provider launch because ${failureClaim.reason} is active for ${failureClaim.incident.incidentId}.\n`);
       log.end();
       await cleanupGitHubAppAuth(authContext);
-      return {
-        ...run,
-        status: "cancelled",
-        exitCode: failureClaim.reason === "backoff" ? "failure_backoff" : "failure_circuit_open",
-        attemptConsumed: false,
-      };
+      return observedDeniedFailureRun(run.id, input);
     }
     prompt = runnerPrompt(executionRun, executionRun.project, authContext);
   } catch (error) {
@@ -3327,16 +3537,22 @@ async function runClaimedRunWithCli(run, input = {}) {
     } catch {
       // Keep the run failure intact even if the summary file cannot be written.
     }
-    const completed = await completeRun(run.id, {
+    const completed = await completeRunAfterExecution(run, {
       status: "failed",
       exitCode: nonRetryableWorkspaceFailureReason(notes) || "workspace_error",
       outputPath,
       lastMessagePath,
       notes,
-    });
+    }, executionRun);
     const pauseReason = nonRetryableWorkspaceFailureReason(notes);
-    if (pauseReason) await pauseTaskForAutomationConfig(run, pauseReason, notes);
+    if (pauseReason) await pauseTaskForAutomationConfig(run, pauseReason, notes, completed);
     return completed;
+  }
+  const stoppedBeforeLaunch = await stopHeldRunBeforeProviderStart(run.id, input);
+  if (stoppedBeforeLaunch) {
+    log.end();
+    await cleanupGitHubAppAuth(authContext);
+    return stoppedBeforeLaunch;
   }
   const args = [
     "exec",
@@ -3450,7 +3666,9 @@ async function runClaimedRunWithCli(run, input = {}) {
       let completionStatus = outputBudgetViolation ? "failed" : code === 0 ? "completed" : "failed";
       let completionCode = outputBudgetViolation || code;
       let validationAttestation = null;
-      if (completionStatus === "completed" && run.group === "builder" && run.workflowMode !== "local") {
+      let validationFailureWhileAttemptingHandoff = false;
+      if (completionStatus === "completed" && run.group === "builder" && run.workflowMode !== "local"
+        && !(await readRunHandoff(run.id, input.state)).task?.workerHandoffBlock) {
         try {
           validationAttestation = await readPrePushValidationAttestation(
             executionRun,
@@ -3460,6 +3678,7 @@ async function runClaimedRunWithCli(run, input = {}) {
         } catch (error) {
           completionStatus = "failed";
           completionCode = "validation_evidence_missing";
+          validationFailureWhileAttemptingHandoff = true;
           notes = `${notes}\n\n${error.message}`.trim();
         }
       }
@@ -3471,6 +3690,7 @@ async function runClaimedRunWithCli(run, input = {}) {
         notes,
         impactPlan: executionRun.impactPlan,
         contextEvidence: { validationAttestation },
+        validationFailureWhileAttemptingHandoff,
         workspaceRoot: input.workspaceRoot,
       }, executionRun);
       resolve(completed);

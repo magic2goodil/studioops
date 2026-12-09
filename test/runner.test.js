@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { chmod, lstat, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { promisify } from "node:util";
 import { projectFromConfig } from "../src/config.js";
@@ -20,6 +21,7 @@ import {
   completeRun,
   completeRunAfterExecution,
   failureEvidenceForRun,
+  linkFreshRunThreadInState,
   observeRunOutput,
   automationPauseReason,
   performGitHubRemoteRecoveryProbe,
@@ -36,6 +38,7 @@ import {
   runQueuedRuns,
   sdkClientOptions,
   successfulHandoffFailure,
+  stopHeldRunBeforeProviderStart,
 } from "../src/runner.js";
 import {
   claimPaidFailureAttempt,
@@ -43,7 +46,8 @@ import {
   failureFingerprint,
 } from "../src/failure-containment.js";
 import { materializeLocalCandidate } from "../src/workspace.js";
-import { eligibleRunWorkspaceSnapshotsInState, resumeBudgetPauseInState } from "../src/store.js";
+import { claimRunWorkspaceCandidatesInState, eligibleRunWorkspaceSnapshotsInState, resumeBudgetPauseInState } from "../src/store.js";
+import { createHermeticTestEnvironment } from "../scripts/test-environment.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -510,6 +514,7 @@ test("GitHub execution context binds the prepared checkout even when preflight h
 test("run completion retains sanitized repository context and excludes source packets", async () => {
   const state = fixtureState();
   const run = state.runs[0];
+  run.status = "running";
   const executionRun = {...run, executionCommitSha:"a".repeat(40),repositoryContext:{status:"partial",commitSha:"a".repeat(40),cacheHit:true,resultCount:12,bytes:8000,packet:"PRIVATE_SOURCE",reason:"PRIVATE_REASON"}};
   const completed = await completeRunAfterExecution(run, {state,status:"failed",exitCode:"test_failure"}, executionRun);
   assert.equal(completed.repositoryContext.status,"partial");
@@ -570,6 +575,113 @@ function builderRun(patch = {}) {
     ...patch,
   };
 }
+
+test("an SDK continuation launches once without reopening the inherited chat", async () => {
+  const isolated = await createHermeticTestEnvironment();
+  try {
+    const repoPath = await createRepository(isolated.testRoot);
+    const baseCommit = await git(repoPath, ["rev-parse", "HEAD"]);
+    const origin = path.join(isolated.testRoot, "origin.git");
+    await git(repoPath, ["clone", "--bare", repoPath, origin]);
+    await git(repoPath, ["remote", "add", "origin", origin]);
+    const stub = fileURLToPath(new URL("./fixtures/codex-fresh-thread", import.meta.url));
+    const state = fixtureState({ status: "in_progress", assignedAgentRole: "builder", assignedThreadId: "older-chat", integrationStatus: "" });
+    Object.assign(state.projects[0], { repoPath, workflowMode: "github" });
+    state.runs = [builderRun({
+      status: "queued", provider: "codex-sdk", workflowMode: "github", prUrl: "",
+      threadId: "older-chat", prompt: "Continue from the saved task evidence.",
+    })];
+    const result = await execFileAsync(process.execPath, ["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import { readFile } from "node:fs/promises";
+      import { mutateState, readState } from ${JSON.stringify(new URL("../src/store.js", import.meta.url).href)};
+      import { claimRuns, failureEvidenceForRun, runClaimedRun } from ${JSON.stringify(new URL("../src/runner.js", import.meta.url).href)};
+      import { claimFailureContainmentPaidAttempt, readFailureIncidents } from ${JSON.stringify(new URL("../src/state-database.js", import.meta.url).href)};
+      const fixture = ${JSON.stringify(state)};
+      await mutateState(state => Object.assign(state, fixture));
+      // Use the production claim and runner with an already verified local Git fixture.
+      const admission = { creditPolicy: { enabled: false }, preflightRun: async () => ({
+        ok: true, workflowMode: "github", gitAuthStrategy: "inherited-ssh", originUrl: ${JSON.stringify(origin)},
+        baseRef: "origin/main", baseCommit: ${JSON.stringify(baseCommit)},
+      }) };
+      const [claimed] = await claimRuns(admission);
+      assert.equal(claimed.previousThreadId, "older-chat");
+      assert.equal(claimed.threadId, "");
+      const execution = {
+        codexBin: ${JSON.stringify(stub)}, workspaces: false,
+        workspaceRoot: ${JSON.stringify(path.join(isolated.testRoot, "runner-workspaces"))},
+        networkAccessEnabled: false,
+      };
+      const run = await runClaimedRun(claimed, execution);
+      assert.equal(run.status, "failed");
+      assert.match(run.notes, /fixture turn ended after linking/);
+      const after = await readState();
+      assert.equal(after.runs[0].threadId, "new-fixture-chat");
+      assert.equal(after.runs[0].previousThreadId, "older-chat");
+      assert.equal(after.tasks[0].assignedThreadId, "older-chat");
+      assert.equal(after.runs[0].workspaceStrategy, "worktree");
+      assert.notEqual(after.runs[0].workspacePath, fixture.projects[0].repoPath);
+      assert.equal(after.events.filter(event => event.type === "run_thread_linked").length, 1);
+      const argvPath = process.env.STUDIOOPS_DATA_DIR + "/sdk-exec-argv";
+      const firstLaunch = await readFile(argvPath, "utf8");
+      const args = firstLaunch.split("\\n");
+      assert.equal(args.filter(arg => arg === "exec").length, 1);
+      assert.ok(!args.includes("resume") && !args.includes("older-chat"));
+
+      // A legacy queued record is still bound by the earlier exhausted incident.
+      // Switching chats or discovering the new executable must not replenish it.
+      const blockedTask = { ...fixture.tasks[0], id: "task_2", title: "Exhausted continuation" };
+      const blocked = { ...fixture.runs[0], id: "run_2", taskId: blockedTask.id, branchName: "codex/exhausted-continuation" };
+      await mutateState(state => { state.tasks.push(blockedTask); state.runs.push(blocked); });
+      const exhausted = {
+        taskId: blocked.taskId, action: "continue_review", provider: "codex-sdk", reasonCode: "provider_unavailable",
+        evidence: failureEvidenceForRun(blocked, await readState(), { codexBin: "/synthetic/previous/codex" }),
+      };
+      assert.equal((await claimFailureContainmentPaidAttempt(exhausted)).admitted, true);
+      assert.equal((await claimFailureContainmentPaidAttempt(exhausted)).admitted, true);
+      const historical = await readFailureIncidents({ taskId: blocked.taskId });
+      const [blockedClaim] = await claimRuns(admission);
+      assert.equal(blockedClaim.previousThreadId, "older-chat");
+      const denied = await runClaimedRun(blockedClaim, execution);
+      assert.equal(denied.status, "cancelled");
+      assert.equal(denied.failureAttemptDenial.reason, "attempt_budget_exhausted");
+      const retained = await readFailureIncidents({ taskId: blocked.taskId });
+      assert.equal(retained.length, historical.length);
+      assert.equal(retained[0].incidentId, historical[0].incidentId);
+      assert.equal(retained[0].generation, historical[0].generation);
+      assert.equal(retained[0].paidAttempts, 2);
+      assert.equal(await readFile(argvPath, "utf8"), firstLaunch);
+      console.log("fresh SDK execution verified");
+    `], { env: isolated.env, timeout: 45000 });
+    assert.match(result.stdout, /fresh SDK execution verified/);
+    assert.equal(await git(repoPath, ["status", "--porcelain"]), "");
+    assert.equal(await git(repoPath, ["rev-parse", "HEAD"]), baseCommit);
+  } finally {
+    await isolated.cleanup();
+  }
+});
+
+test("a stale thread event cannot overwrite a newer run or an independently changed review link", () => {
+  const sha = "a".repeat(40);
+  const state = fixtureState({ reviewSubjectSha: sha, reviewSubjectCycle: 2, reviewCycle: 1,
+    reviewerThreadId: "operator-later-chat", reviewerThreadIds: { "lead-reviewer": "operator-later-chat" } }, {
+    startedAt: "2026-12-04T13:00:00.000Z", status: "running", group: "reviewer", role: "lead-reviewer",
+    reviewSubjectSha: sha, candidateCycle: 2, threadId: "", previousThreadId: "old-role-chat",
+  });
+  const claimed = { ...state.runs[0] };
+  assert.throws(() => linkFreshRunThreadInState(state, claimed, "old-role-chat"), /independent chat/);
+  linkFreshRunThreadInState(state, claimed, "fresh-role-chat");
+  assert.equal(state.runs[0].threadId, "fresh-role-chat");
+  assert.equal(state.tasks[0].reviewerThreadId, "operator-later-chat");
+  assert.equal(state.tasks[0].reviewerThreadIds[claimed.role], "operator-later-chat");
+  assert.throws(() => linkFreshRunThreadInState(state, claimed, "unexpected-chat"), /different chat binding/);
+  state.tasks[0].reviewSubjectSha = "b".repeat(40);
+  assert.throws(() => linkFreshRunThreadInState(state, claimed, "fresh-role-chat"), /running task or review candidate changed/);
+  state.tasks[0].reviewSubjectSha = sha;
+  state.runs[0].status = "completed";
+  assert.throws(() => linkFreshRunThreadInState(state, claimed, "fresh-role-chat"), /running task or review candidate changed/);
+  assert.equal(state.events.filter(event => event.type === "run_thread_linked").length, 1);
+});
 
 test("stale QA remediation runs are skipped before runner launch", () => {
   const report = planRunnableRuns(fixtureState(), { limit: 1 });
@@ -1030,7 +1142,7 @@ test("local preflight never prepares GitHub auth and creates an isolated no-orig
   }
 });
 
-test("prepared GitHub workspaces enforce exact-SHA validation through the git executable", async () => {
+test("prepared GitHub workspaces enforce exact-SHA validation with or without the Git wrapper", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "studioops-git-hook-workspace-"));
   try {
     const repoPath = await createRepository(root);
@@ -1041,6 +1153,7 @@ test("prepared GitHub workspaces enforce exact-SHA validation through the git ex
     await git(repoPath, ["push", "--set-upstream", "origin", "main"]);
 
     const marker = path.join(root, "validation-ran.txt");
+    const rejectValidation = path.join(root, "fail-validation");
     const run = {
       ...builderRun({
         id: "run_git_hook_workspace",
@@ -1055,12 +1168,12 @@ test("prepared GitHub workspaces enforce exact-SHA validation through the git ex
         repoUrl: remotePath,
         workflowMode: "github",
         defaultBranch: "main",
-        validationCommands: [`printf validated > ${JSON.stringify(marker)}`],
+        validationCommands: [`test ! -e ${JSON.stringify(rejectValidation)} && printf validated > ${JSON.stringify(marker)}`],
       },
     };
     const workspace = await prepareRunWorkspace(run, {
       workspaceRoot: path.join(root, "workspaces"),
-      validationHookRoot: path.join(root, "runtime"),
+      validationHookRoot: path.join(root, "runner's runtime"),
       persistRunWorkspace: async () => {},
     }, { write() {} });
     await writeFile(path.join(workspace.workspacePath, "candidate.txt"), "candidate\n", "utf8");
@@ -1085,9 +1198,57 @@ test("prepared GitHub workspaces enforce exact-SHA validation through the git ex
     const attestation = await readPrePushValidationAttestation(
       run,
       workspace.workspacePath,
-      path.join(root, "runtime"),
+      path.join(root, "runner's runtime"),
     );
     assert.equal(attestation.outcome, "passed");
+
+    await rm(marker);
+    await writeFile(path.join(workspace.workspacePath, "candidate.txt"), "next candidate\n", "utf8");
+    await git(workspace.workspacePath, ["add", "candidate.txt"]);
+    await git(workspace.workspacePath, ["commit", "-m", "Next candidate"]);
+
+    // Emulate a login shell that restores PATH and a Git that ignores
+    // GIT_CONFIG_COUNT, while keeping command-scoped Git parameters intact.
+    const fallbackEnv = sdkClientOptions({
+      workflowMode: "github",
+      gitHooksPath: workspace.gitHooksPath,
+      path: process.env.PATH,
+    }, {
+      token: "fixture-only",
+      role: "builder",
+      app: { slug: "test-app" },
+      repo: { owner: "fixture", name: "demo" },
+      askpassPath: path.join(root, "unused-askpass"),
+    }).env;
+    fallbackEnv.PATH = process.env.PATH;
+    delete fallbackEnv.GIT_CONFIG_COUNT;
+    const gitOptions = {
+      cwd: workspace.workspacePath,
+      env: fallbackEnv,
+    };
+    const { stdout: credentialScope } = await execFileAsync("git", ["config", "--get", "credential.useHttpPath"], gitOptions);
+    assert.equal(credentialScope.trim(), "true");
+
+    const remoteRef = `refs/heads/${run.branchName}`;
+    const originalRemote = await git(remotePath, ["rev-parse", remoteRef]);
+    await writeFile(rejectValidation, "reject\n");
+    await assert.rejects(
+      execFileAsync("git", ["push", "origin", "HEAD"], gitOptions),
+      (error) => error.stderr.includes("StudioOps blocked this push"),
+    );
+    assert.equal(await git(remotePath, ["rev-parse", remoteRef]), originalRemote);
+
+    await rm(rejectValidation);
+    await execFileAsync("git", ["push", "origin", "HEAD"], gitOptions);
+    assert.equal(await git(remotePath, ["rev-parse", remoteRef]), await git(workspace.workspacePath, ["rev-parse", "HEAD"]));
+    assert.equal(await readFile(marker, "utf8"), "validated");
+    const nextAttestation = await readPrePushValidationAttestation(
+      run,
+      workspace.workspacePath,
+      path.join(root, "runner's runtime"),
+    );
+    assert.equal(nextAttestation.outcome, "passed");
+    assert.notEqual(attestation.path, nextAttestation.path);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1517,6 +1678,19 @@ test("an inaccessible GitHub preflight is retried once after an injectable delay
   assert.equal(state.tasks[0].automationBlocker, undefined);
 });
 
+test("a claimed run blocked before provider start does not consume a provider attempt", async () => {
+  const state = fixtureState({ status: "in_progress", integrationStatus: "", assignedAgentRole: "builder", branchName: "codex/demo-task" },
+    { actionType: "start_builder", integrationStatus: "", branchName: "codex/demo-task" });
+  const claimed = await claimRuns({ state, limit: 1, preflightRun: async () => ({ ok: true, workflowMode: "github", originUrl: "https://github.com/example/demo.git" }) });
+  assert.equal(claimed.length, 1);
+  assert.ok(state.runs[0].creditClaimAdmission);
+  state.tasks[0].workerHandoffBlock = { reason: "explicit_block_requires_resolution", runIds: ["run_1"], blockedAt: new Date().toISOString() };
+  const stopped = await stopHeldRunBeforeProviderStart("run_1", { state });
+  assert.equal(stopped.status, "cancelled");
+  assert.equal(stopped.attemptConsumed, false);
+  assert.deepEqual(stopped.creditClaimAdmission, state.runs[0].creditClaimAdmission);
+});
+
 test("two inaccessible GitHub preflights cancel before launch and schedule exact recovery", async () => {
   const state = fixtureState({
     status: "in_progress",
@@ -1896,13 +2070,6 @@ test("runner cleanup removes worktree, clone, and local-clone fixtures without t
       readDiskAvailability: cleanupDiskReader([
         { availableBytes: 100_000, availablePercent: 10, pressure: false },
       ]),
-      git: async (args, options) => {
-        if (args[0] === "worktree" && args[1] === "remove") {
-          await rm(args.at(-1), { recursive: true, force: true });
-          return { stdout: "", stderr: "" };
-        }
-        return execFileAsync("git", args, options);
-      },
       nowMs: Date.parse("2026-08-17T00:00:00.000Z"),
     });
     assert.equal(report.selectedCount, 3, JSON.stringify(report));
@@ -1914,6 +2081,251 @@ test("runner cleanup removes worktree, clone, and local-clone fixtures without t
     assert.equal((await git(sourceRepo, ["worktree", "list", "--porcelain"])).split("worktree ").length - 1, 1);
   } finally {
     await rm(temporaryRoot, { recursive: true, force: true });
+  }
+});
+
+test("runner cleanup uses a capable absolute Git when PATH selects legacy Git", async () => {
+  const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "studioops-cleanup-legacy-git-"));
+  const root = await realpath(temporaryRoot);
+  try {
+    const sourceRepo = await createRepository(root, { name: "source" });
+    const workspaceRoot = path.join(root, "workspaces");
+    const target = path.join(workspaceRoot, "demo", "run_legacy-cleanup-legacy");
+    await git(sourceRepo, ["worktree", "add", "-b", "cleanup-legacy", target, "main"]);
+    const legacyBin = path.join(root, "legacy-bin");
+    const calls = path.join(root, "legacy-calls");
+    await mkdir(legacyBin);
+    await writeFile(path.join(legacyBin, "git"), `#!/bin/sh
+printf '%s\\n' "$*" >> '${calls.replaceAll("'", "'\\''")}'
+printf '%s\\n' 'usage: git worktree add [options]' '   or: git worktree list [options]' >&2
+exit 129
+`);
+    await chmod(path.join(legacyBin, "git"), 0o700);
+    const state = {
+      meta: {}, projects: [{ id: "project_1", key: "demo", repoPath: sourceRepo }],
+      runs: [{ id: "run_legacy", projectId: "project_1", projectKey: "demo", status: "failed", completedAt: "2026-08-01T00:00:00.000Z", branchName: "cleanup-legacy", workspaceStrategy: "worktree", workspacePath: target }],
+    };
+    const report = await runWorkspaceCleanup({
+      state, workspaceRoot, dataPath: path.join(root, "data"), path: legacyBin,
+      workspaceRetention: { retainForHours: { failed: 1 } },
+      readDiskAvailability: cleanupDiskReader([{ availableBytes: 100_000, availablePercent: 10, pressure: false }]),
+      nowMs: Date.parse("2026-08-17T00:00:00.000Z"),
+    });
+    assert.equal(report.selectedCount, 1, JSON.stringify(report));
+    assert.equal(report.failures.length, 0);
+    assert.deepEqual((await readFile(calls, "utf8")).trim().split("\n"), ["worktree -h"]);
+    await assert.rejects(() => lstat(target), { code: "ENOENT" });
+    assert.equal(await readFile(path.join(sourceRepo, "README.md"), "utf8"), "test\n");
+    assert.equal(await git(sourceRepo, ["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+  } finally {
+    await rm(temporaryRoot, { recursive: true, force: true });
+  }
+});
+
+test("runner cleanup rejects unsupported Git once before claiming a cleanup batch", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "studioops-cleanup-git-unavailable-"));
+  try {
+    const workspaceRoot = path.join(root, "workspaces");
+    const runs = Array.from({ length: 25 }, (_, index) => ({
+      id: `run_${index}`, projectId: "project_1", projectKey: "demo", status: "failed",
+      completedAt: "2026-08-01T00:00:00.000Z", branchName: `branch-${index}`,
+      workspaceStrategy: "worktree", workspacePath: path.join(workspaceRoot, "demo", `run_${index}-branch-${index}`),
+    }));
+    await mkdir(runs[0].workspacePath, { recursive: true });
+    const evidence = path.join(runs[0].workspacePath, "keep.txt");
+    await writeFile(evidence, "unchanged evidence\n");
+    const state = { meta: {}, projects: [{ id: "project_1", key: "demo", repoPath: path.join(root, "source") }], runs };
+    const original = structuredClone(state);
+    const calls = [];
+    let claims = 0;
+    const report = await runWorkspaceCleanup({
+      state, workspaceRoot, dataPath: path.join(root, "data"),
+      eligibleRunWorkspaceSnapshots: async () => runs.map((run) => ({ runId: run.id, workspacePath: run.workspacePath, workspaceStrategy: run.workspaceStrategy })),
+      claimRunWorkspaceCandidates: async () => { claims += 1; throw new Error("must not claim"); },
+      readDiskAvailability: cleanupDiskReader([{ availableBytes: 100, availablePercent: 0.1, pressure: true }]),
+      git: async (args) => {
+        calls.push(args);
+        const error = new Error("legacy Git usage");
+        error.code = 129;
+        error.stderr = "usage: git worktree add [options]\n   or: git worktree list [options]\n";
+        throw error;
+      },
+    });
+    assert.equal(report.failureCount, 1);
+    assert.equal(report.failures[0].code, "WORKSPACE_CLEANUP_GIT_UNSUPPORTED");
+    assert.equal(report.selectedCount, 0);
+    assert.deepEqual(calls, [["worktree", "-h"]]);
+    assert.equal(claims, 0);
+    assert.deepEqual(state, original);
+    assert.equal(await readFile(evidence, "utf8"), "unchanged evidence\n");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("unsupported cleanup Git leaves healthy runner admission available and preserves the disk gate", async () => {
+  const state = {
+    meta: {}, projects: [{ id: "project_1", key: "demo" }],
+    runs: [{ id: "run_cleanup_unsupported", projectId: "project_1", workspaceStrategy: "worktree", workspacePath: "/unused-fixture/run_cleanup_unsupported" }],
+  };
+  let cleanupClaims = 0;
+  let runClaims = 0;
+  const options = {
+    state, workspaceRoot: "/unused-fixture", dataPath: "/unused-fixture-data",
+    eligibleRunWorkspaceSnapshots: async () => [{ runId: state.runs[0].id, workspacePath: state.runs[0].workspacePath, workspaceStrategy: "worktree" }],
+    claimRunWorkspaceCandidates: async () => { cleanupClaims += 1; throw new Error("must not claim cleanup"); },
+    git: async () => ({ stdout: "usage: git worktree add [options]\n", stderr: "" }),
+    reconcileStaleRuns: async () => [],
+    claimRuns: async () => { runClaims += 1; return []; },
+    runGitHubRemoteRecoveryProbes: async () => [],
+  };
+  const healthy = await runQueuedRuns({
+    ...options,
+    readDiskAvailability: cleanupDiskReader([{ availableBytes: 100_000, availablePercent: 10, pressure: false }]),
+  });
+  assert.equal(healthy.paused, undefined);
+  assert.equal(healthy.cleanup.failureCount, 1);
+  assert.equal(runClaims, 1);
+  assert.equal(cleanupClaims, 0);
+  const lowDisk = await runQueuedRuns({
+    ...options,
+    readDiskAvailability: cleanupDiskReader([{ availableBytes: 1, availablePercent: 0.1, pressure: true }]),
+  });
+  assert.equal(lowDisk.paused, true);
+  assert.equal(lowDisk.pauseReason, "disk_space_below_safety_threshold");
+  assert.equal(runClaims, 1);
+  assert.equal(cleanupClaims, 0);
+});
+
+test("cleanup claim excludes measured path, strategy or source-repository drift and unmeasured workspaces", async () => {
+  const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "studioops-cleanup-measurement-race-"));
+  const root = await realpath(temporaryRoot);
+  try {
+    for (const drift of ["path", "strategy", "repository", "unmeasured"]) {
+      const sourceRepo = await createRepository(root, { name: `source-${drift}` });
+      const workspaceRoot = path.join(root, `workspaces-${drift}`);
+      const target = path.join(workspaceRoot, "demo", "run_race-race");
+      const replacement = path.join(workspaceRoot, "demo", "run_race-replacement");
+      if (["strategy", "repository"].includes(drift)) await git(sourceRepo, ["worktree", "add", "-b", "race", target, "main"]);
+      else await mkdir(target, { recursive: true });
+      await mkdir(replacement, { recursive: true });
+      await writeFile(path.join(target, "keep.txt"), "original unique evidence\n");
+      await writeFile(path.join(replacement, "keep.txt"), "replacement unique evidence\n");
+      const run = {
+        id: "run_race", projectId: "project_1", projectKey: "demo", status: "failed",
+        completedAt: "2026-08-01T00:00:00.000Z", branchName: "race",
+        workspaceStrategy: drift === "repository" ? "worktree" : "clone", workspacePath: target, workspaceBytesVerified: true, workspaceBytes: 1,
+      };
+      const state = { meta: {}, projects: [{ id: "project_1", key: "demo", repoPath: sourceRepo }], runs: drift === "unmeasured" ? [] : [run] };
+      const originalState = structuredClone(state);
+      const replacementRepo = drift === "repository" ? await createRepository(root, { name: "replacement-source" }) : "";
+      const calls = [];
+      const expectedCalls = drift === "repository" ? [["worktree", "-h"]] : [];
+      let currentState;
+      const report = await runWorkspaceCleanup({
+        state, workspaceRoot, dataPath: path.join(root, "data"),
+        workspaceRetention: { retainForHours: { failed: 1 } },
+        readDiskAvailability: cleanupDiskReader([{ availableBytes: 100_000, availablePercent: 10, pressure: false }]),
+        git: async (args, options) => { calls.push(args); return execFileAsync("/usr/bin/git", args, options); },
+        claimRunWorkspaceCandidates: async (input) => {
+          assert.deepEqual(calls, expectedCalls, "capability must precede a claim of measured worktrees");
+          currentState = structuredClone(state);
+          if (drift === "unmeasured") currentState.runs.push(structuredClone(run));
+          if (drift === "path") {
+            currentState.runs[0].workspacePath = replacement;
+            currentState.runs[0].branchName = "replacement";
+          }
+          if (drift === "strategy") currentState.runs[0].workspaceStrategy = "worktree";
+          if (drift === "repository") currentState.projects[0].repoPath = replacementRepo;
+          return claimRunWorkspaceCandidatesInState(currentState, input);
+        },
+        nowMs: Date.parse("2026-08-17T00:00:00.000Z"),
+      });
+      assert.equal(report.selectedCount, 0, `${drift}: ${JSON.stringify(report)}`);
+      assert.equal(report.failureCount, 0);
+      assert.equal(report.selection.excludedByReason[drift === "unmeasured" ? "workspace_not_measured" : "workspace_measurement_changed"], 1);
+      assert.deepEqual(calls, expectedCalls, "no remove or prune after identity drift");
+      assert.equal(currentState.runs[0].workspaceCleanup, undefined);
+      assert.deepEqual(state, originalState);
+      assert.equal(await readFile(path.join(target, "keep.txt"), "utf8"), "original unique evidence\n");
+      assert.equal(await readFile(path.join(replacement, "keep.txt"), "utf8"), "replacement unique evidence\n");
+    }
+  } finally {
+    await rm(temporaryRoot, { recursive: true, force: true });
+  }
+});
+
+test("repository drift cannot inflate measured capacity pressure for younger workspaces", async () => {
+  const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "studioops-cleanup-capacity-binding-"));
+  const root = await realpath(temporaryRoot);
+  try {
+    const workspaceRoot = path.join(root, "workspaces");
+    const projects = [
+      { id: "project_1", key: "large", repoPath: path.join(root, "original-source") },
+      { id: "project_2", key: "young", repoPath: path.join(root, "young-source") },
+    ];
+    const runs = projects.map((project, index) => ({
+      id: `run_${index}`, projectId: project.id, projectKey: project.key,
+      status: "failed", completedAt: "2026-08-15T00:00:00.000Z",
+      branchName: "fixture", workspaceStrategy: "worktree",
+      workspacePath: path.join(workspaceRoot, project.key, `run_${index}-fixture`),
+    }));
+    for (const run of runs) await mkdir(run.workspacePath, { recursive: true });
+    const input = {
+      workspaceRoot, nowMs: Date.parse("2026-08-17T00:00:00.000Z"), withSelectionReport: true,
+      policy: { retainForHours: { failed: 1000 }, pressureMinAgeHours: 24, maxRetainedBytes: 100 },
+      verifiedWorkspaceBytes: { run_0: 1000, run_1: 10 },
+      workspaceMeasurementBindings: Object.fromEntries(runs.map((run, index) => [run.id, {
+        workspacePath: run.workspacePath, workspaceStrategy: run.workspaceStrategy,
+        projectId: run.projectId, sourceRepoPath: projects[index].repoPath,
+      }])),
+    };
+    const state = { meta: {}, projects, runs };
+    const original = eligibleRunWorkspaceSnapshotsInState(state, input);
+    assert.equal(original.capacityPressure, true);
+    assert.equal(original.verifiedRetainedBytes, 1010);
+    assert.equal(original.candidates.some((item) => item.runId === "run_1"), true);
+    const current = structuredClone(state);
+    current.projects[0].repoPath = path.join(root, "replacement-source");
+    const changed = eligibleRunWorkspaceSnapshotsInState(current, input);
+    assert.equal(changed.verifiedRetainedBytes, 10);
+    assert.equal(changed.capacityPressure, false);
+    assert.deepEqual(changed.candidates, []);
+    assert.equal(changed.report.excludedByReason.workspace_measurement_changed, 1);
+    assert.equal(changed.report.excludedUnknownSizeCountByReason.workspace_measurement_changed, 1);
+    assert.equal(changed.report.excludedVerifiedBytesByReason.workspace_measurement_changed, undefined);
+    assert.equal(changed.report.excludedByReason.minimum_age_not_reached, 1);
+    const claimed = claimRunWorkspaceCandidatesInState(current, input);
+    assert.deepEqual(claimed.candidates, []);
+    assert.equal(current.runs.every((run) => !run.workspaceCleanup), true);
+  } finally {
+    await rm(temporaryRoot, { recursive: true, force: true });
+  }
+});
+
+test("clone-only cleanup does not require Git worktree capability", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "studioops-clone-cleanup-no-git-"));
+  try {
+    const workspaceRoot = path.join(root, "workspaces");
+    const target = path.join(workspaceRoot, "demo", "run_clone-clone");
+    await mkdir(target, { recursive: true });
+    await writeFile(path.join(target, "payload"), "test-owned clone\n");
+    const state = { meta: {}, projects: [{ id: "project_1", key: "demo" }], runs: [{
+      id: "run_clone", projectId: "project_1", projectKey: "demo", status: "failed",
+      completedAt: "2026-08-01T00:00:00.000Z", branchName: "clone", workspaceStrategy: "clone", workspacePath: target,
+    }] };
+    const report = await runWorkspaceCleanup({
+      state, workspaceRoot, dataPath: path.join(root, "data"),
+      workspaceRetention: { retainForHours: { failed: 1 } },
+      readDiskAvailability: cleanupDiskReader([{ availableBytes: 100_000, availablePercent: 10, pressure: false }]),
+      git: async () => { throw new Error("Git is not needed for a clone-only claim"); },
+      nowMs: Date.parse("2026-08-17T00:00:00.000Z"),
+    });
+    assert.equal(report.selectedCount, 1, JSON.stringify(report));
+    assert.equal(report.failureCount, 0);
+    await assert.rejects(() => lstat(target), { code: "ENOENT" });
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

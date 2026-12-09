@@ -240,6 +240,7 @@
         "src/workspace.js",
         "src/project-validation-sandbox.js",
         "test/runner.test.js",
+        "test/fixtures/codex-fresh-thread",
         "test/run-output-evidence.test.js",
         "test/local-workspace-handoff.test.js",
         "src/git-lock.js",

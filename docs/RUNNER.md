@@ -56,6 +56,8 @@ The watch process schedules a fresh durable-claim sweep on every configured inte
 
 The default policy permits two attempts for an unchanged fault, using the current durable fault counter and a 30-second base backoff. A cancellation before claim does not consume an attempt. The durable failure ledger owns the current attempt count, including equivalent action/provider aliases and verified recovery generations. Historical run totals cannot make a recovered run start above its limit. The dispatcher rejects an exhausted stage before creating a run and records one actionable blocker. A larger configured stage allowance or a verified successor incident may recover an unchanged workflow; missing incident evidence cannot do so. A runner startup sweep also recovers dead-PID and overlong `running` records so one crashed process cannot consume concurrency forever.
 
+When a task is explicitly blocked while a worker is active, StudioOps retains that handoff across scheduling and recovery instead of interpreting the worker's clean exit as a completed delivery. After the underlying issue is addressed and the active run has ended, use `resolve-worker-handoff TASK_ID --expected-state-version N --reason "..."` to record a version-bound local terminal confirmation. Unstarted queued runs for that task are cancelled with receipts; running work is not interrupted. The task remains blocked until a separate explicit status repair, and independent failure and budget holds still apply. Local terminal confirmation is an operational convention, not an identity boundary against programs running as the same OS user.
+
 Before claiming work, the runner checks the data volume used for SQLite state and run output. The default safety floor is 5 GiB or 2% free, whichever is stricter. Existing builders are not killed by this check; new claims pause until capacity is restored, and the watchdog records the reason instead of entering a restart loop.
 
 Before that claim gate, the runner performs the configured terminal-workspace
@@ -88,7 +90,7 @@ deploy/local/com.codex.mission-control.runner.plist.example
 The runner supports two execution providers:
 
 - `codex-cli`: default, shells out to the local Codex CLI with `codex exec`
-- `codex-sdk`: uses `@openai/codex-sdk`, streams structured events, stores the Codex thread ID, and resumes the same task thread on later runs
+- `codex-sdk`: uses `@openai/codex-sdk`, streams structured events, and opens a fresh Codex thread for each admitted run
 
 Use the SDK provider for one sweep:
 
@@ -114,7 +116,7 @@ Or make it the default in `studioops.config.md`:
 }
 ```
 
-The SDK currently wraps the Codex CLI's structured JSON mode and persists threads in `~/.codex/sessions`. StudioOps records the returned thread ID on the run and on the task so later dispatches can resume it. If Codex Desktop surfaces those SDK-created sessions in the sidebar, they should appear as visible tasks; if not, the thread IDs still remain resumable through StudioOps.
+The SDK wraps the Codex CLI's structured JSON mode. StudioOps records the returned thread ID on the run. A chat link inherited from the task is kept in `previousThreadId` for reference. The runner carries forward the task's recorded handoff, repository scope, and exact review candidate in the new chat. A linked chat never serves as the SDK write target. SDK continuations with a prior chat use an isolated workspace for implementation and review, and architecture runs retain their read-only source workflow. Opening a new chat changes neither the run's admission nor its failure-attempt budget.
 
 ## Codex CLI
 
