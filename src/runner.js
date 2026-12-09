@@ -121,7 +121,8 @@ const DEFAULT_RUNNER_PATH = [
 ].join(":");
 
 const WORKSPACE_CLEANUP_LIMIT = 25;
-export const WORKER_OUTPUT_POLICY_VERSION = "bounded-command-guidance-v2";
+export const WORKER_OUTPUT_POLICY_VERSION = "index-first-native-tool-cap-v3";
+const MODEL_TOOL_OUTPUT_TOKEN_LIMIT = 2_000;
 const MAX_OVERSIZED_READ_IDENTITIES = 64;
 
 function oversizedReadIdentity(event, output) {
@@ -1854,7 +1855,7 @@ function githubWorkflowAuthForPrompt(run, authContext) {
   return formatGitHubAppAuthForPrompt(authContext);
 }
 
-function runnerPrompt(run, project, authContext = null) {
+export function runnerPrompt(run, project, authContext = null) {
   const missionControlCli = path.join(MODULE_DIR, "mission-control-cli.js");
   const taskUrl = run.taskUrl || `http://127.0.0.1:4317/tasks/${run.taskId}`;
   const sourceRepoPath = project?.sourceRepoPath || project?.repoPath || "(not recorded)";
@@ -1863,8 +1864,7 @@ function runnerPrompt(run, project, authContext = null) {
   const impactPacket = run.impactPlan
     ? formatImpactPlanForPrompt(run.impactPlan)
     : "SCOPED CONTEXT PACKET\n- No repository component map was available. Fail closed to the declared file scope and final aggregate validation.";
-  return `${impactPacket}
-${run.repositoryContextPacket ? `\n${run.repositoryContextPacket}\n` : ""}
+  return `${run.repositoryContextPacket ? `${run.repositoryContextPacket}\n\n` : ""}${impactPacket}
 
 StudioOps automation run: ${run.id}
 
@@ -1911,7 +1911,9 @@ Automation rules:
 - If blocked, add a StudioOps comment explaining the blocker and set the task to an appropriate blocked/needs_changes state.
 - The runner will mark this run completed or failed based on your process exit code.
 Bounded inspection rules:
-- Use the precomputed scoped/repository context packets already supplied. They are advisory, but unchanged context does not need to be printed again.
+- Start with the repository index above. For indexed locations, go directly to the named symbol and line range. Treat the scoped packet as the edit and validation boundary.
+- If the index is partial or omits a needed symbol, use one bounded search for that specific gap. If retrieval is unavailable, start with the declared component or file scope and use the same bounded search. Read only the relevant sections of policies and guides.
+- Codex caps tool results sent to the model. If a result is shortened, narrow the next read to the missing evidence. Save full test output privately and report the exit status and targeted failure excerpt.
 - Inspect component maps by the required component or JSON keys. Batch independent targeted searches and file excerpts in one command when practical; keep each excerpt focused (normally at most 80 lines) and cap the command's combined output at 8,000 characters. Check every result; run dependent or adaptive steps sequentially.
 - Do not concatenate full source, test, standard, README, state, task, or log files into one command. Redirect noisy validation output to a private local log and print only exit status plus a short relevant excerpt.
 - The first oversized command is guidance and the same worker continues. Use the output already returned; do not repeat an equivalent broad command or output. Preserved discovery artifacts are digest-bound evidence for targeted excerpts, not an instruction to print the artifact again.
@@ -3320,6 +3322,7 @@ export function sdkClientOptions(input = {}, authContext = null) {
   }
   return {
     codexPathOverride,
+    config: { tool_output_token_limit: MODEL_TOOL_OUTPUT_TOKEN_LIMIT },
     env,
   };
 }
@@ -3560,6 +3563,8 @@ async function runClaimedRunWithCli(run, input = {}) {
     run.model || input.model || DEFAULT_EXECUTION_POLICY.model,
     "--config",
     `model_reasoning_effort=${JSON.stringify(run.modelReasoningEffort || input.modelReasoningEffort || DEFAULT_EXECUTION_POLICY.reasoningEffort)}`,
+    "--config",
+    `tool_output_token_limit=${MODEL_TOOL_OUTPUT_TOKEN_LIMIT}`,
     "--cd",
     executionRun.project.repoPath,
     "--dangerously-bypass-approvals-and-sandbox",

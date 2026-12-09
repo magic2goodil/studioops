@@ -757,7 +757,7 @@ state-only work never push. Worker turns retain the 30-minute default timeout.
 
 Finally, `defaults.runner.outputGuard` records guidance and bounds the stored event
 when one command exceeds 24,000 characters. The first broad read does not discard
-an otherwise useful run. Cumulative command output above 160,000 characters remains
+an otherwise useful run. Cumulative command output above 250,000 characters remains
 a hard circuit breaker, preventing repeated broad searches or test dumps from
 expanding into a multi-million-token transcript. A cumulative violation blocks the
 task with explicit output-budget evidence until the work is resumed with targeted
@@ -840,7 +840,7 @@ fault; a verified repair is required for a new recovery generation. Attempt
 admission is checked before creating another run.
 
 A 25,000-character SDK command threshold provides discovery guidance while the
-160,000-character cumulative command-output ceiling and repeated identical
+250,000-character cumulative command-output ceiling and repeated identical
 oversized-output protection remain hard bounds. Effective-token budgets and the
 30-minute worker timeout are separate controls. See [Runner](RUNNER.md) for the
 SDK limitation and private evidence behavior.
