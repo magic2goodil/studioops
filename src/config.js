@@ -18,7 +18,7 @@ export const INSTALLED_AUTOMATION_CAPACITY = Object.freeze({
 });
 export const DEFAULT_RUN_OUTPUT_GUARD = Object.freeze({
   maxCommandOutputChars: 24_000,
-  maxCumulativeCommandOutputChars: 160_000,
+  maxCumulativeCommandOutputChars: 250_000,
 });
 export const DEFAULT_GLOBAL_RUN_ADMISSION = Object.freeze({
   maxActiveMeteredRuns: 2,

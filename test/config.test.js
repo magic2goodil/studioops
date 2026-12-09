@@ -25,13 +25,13 @@ const execFileAsync = promisify(execFile);
 test("runner output guard defaults are finite and configurable", () => {
   assert.deepEqual(normalizeRunOutputGuard(), {
     maxCommandOutputChars: 24_000,
-    maxCumulativeCommandOutputChars: 160_000,
+    maxCumulativeCommandOutputChars: 250_000,
   });
   const config = normalizeConfig({
     defaults: { runner: { outputGuard: { maxCommandOutputChars: 12_000 } } },
   });
   assert.equal(config.defaults.runner.outputGuard.maxCommandOutputChars, 12_000);
-  assert.equal(config.defaults.runner.outputGuard.maxCumulativeCommandOutputChars, 160_000);
+  assert.equal(config.defaults.runner.outputGuard.maxCumulativeCommandOutputChars, 250_000);
 });
 
 test("completed-run admission windows normalize to inert compatibility evidence", () => {

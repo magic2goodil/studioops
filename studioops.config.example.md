@@ -164,7 +164,7 @@ The app reads the first fenced `json studioops-config` block in this file.
       "workspaceRoot": "~/.codex/studioops/run-workspaces",
       "outputGuard": {
         "maxCommandOutputChars": 24000,
-        "maxCumulativeCommandOutputChars": 160000
+        "maxCumulativeCommandOutputChars": 250000
       },
       "workspaceRetention": {
         "enabled": true,

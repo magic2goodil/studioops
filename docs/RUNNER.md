@@ -192,10 +192,12 @@ result is saved as a private redacted, digest-bound artifact, its persisted even
 is bounded, and the same worker continues. An identical oversized result repeated
 in that worker or the hard cumulative output ceiling stops the attempt. A
 validation command with changed output may continue within the cumulative bound.
-The SDK reports completed tool results after delivering them to its model;
-bounding the StudioOps log does not retroactively truncate that model context.
-Workers receive explicit instructions to use component maps, context packets and
-small excerpts instead of concatenating whole files or dumping board state.
+StudioOps sets Codex's native `tool_output_token_limit` to 2,000 tokens on SDK
+and CLI workers. Codex applies this per-result limit to model context. The
+runner separately preserves bounded, redacted command evidence and applies
+the configured 250,000-character cumulative stop. Use the commit-bound code
+index first, then inspect the specific symbol, source range or uncovered gap.
+Save full validation output privately and return its status and a short excerpt.
 
 Recovery evidence includes the output/read policy, retry settings, executable
 selection and meaningful dependency source/status. SDK/CLI transport changes and

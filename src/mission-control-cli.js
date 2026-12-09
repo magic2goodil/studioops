@@ -262,7 +262,7 @@ async function setup() {
           workspaceRoot: defaultStudioOpsWorkspaceRoot("run"),
           outputGuard: {
             maxCommandOutputChars: 24000,
-            maxCumulativeCommandOutputChars: 160000,
+            maxCumulativeCommandOutputChars: 250000,
           },
           gitLock: {
             lockRoot: defaultStudioOpsGitLockRoot(),

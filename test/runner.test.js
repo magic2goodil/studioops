@@ -36,6 +36,7 @@ import {
   runGitHubRemoteRecoveryProbes,
   runWorkspaceCleanup,
   runQueuedRuns,
+  runnerPrompt,
   sdkClientOptions,
   successfulHandoffFailure,
   stopHeldRunBeforeProviderStart,
@@ -50,6 +51,31 @@ import { claimRunWorkspaceCandidatesInState, eligibleRunWorkspaceSnapshotsInStat
 import { createHermeticTestEnvironment } from "../scripts/test-environment.js";
 
 const execFileAsync = promisify(execFile);
+
+test("worker prompt starts with the code index and the SDK applies a native model output cap", () => {
+  const project = { name: "Fixture project", repoPath: "/fixture/repo" };
+  const run = {
+    id: "fixture_run",
+    taskId: "fixture_task",
+    role: "builder",
+    repositoryContextPacket: "ADVISORY REPOSITORY CONTEXT\nFixture symbol at src/app.js:42",
+  };
+  const prompt = runnerPrompt(run, project);
+  assert.ok(prompt.startsWith(run.repositoryContextPacket));
+  assert.ok(prompt.indexOf("SCOPED CONTEXT PACKET") > run.repositoryContextPacket.length);
+  assert.match(prompt, /one bounded search for that specific gap/);
+  assert.match(prompt, /maximum|at most/);
+  assert.deepEqual(sdkClientOptions({ codexBin: "/fixture/bin/codex" }).config, {
+    tool_output_token_limit: 2_000,
+  });
+});
+
+test("the default cumulative output guard allows 250,000 characters and stops at the next one", () => {
+  const command = (output) => ({ type: "item.completed", item: { type: "command_execution", aggregated_output: output } });
+  const state = {};
+  assert.equal(observeRunOutput(command("x".repeat(250_000)), state).violation, null);
+  assert.equal(observeRunOutput(command("a"), state).violation.code, "cumulative_command_output_budget_exceeded");
+});
 
 test("worker output guard warns once without ending the worker and retains the hard cumulative limit", () => {
   const event = (size) => ({
