@@ -13,6 +13,7 @@ import {
   readState,
   readStateReadOnly,
   resetAutomationCircuitInState,
+  reviewHandoffCandidateKey,
   reviewStagesForTask,
   taskAutomationCircuitIsCurrent,
   workflowSnapshotForTask,
@@ -153,7 +154,13 @@ function dispatchKeyFor(task, action) {
 function activeRunMatches(run, action, task) {
   if (run.taskId !== task.id) return false;
   if (["notify_owner", "notify_qa_review", "qa_bundle_ready"].includes(action.type)) {
-    return run.actionType === action.type && !FINAL_RUN_STATUSES.has(run.status);
+    if (run.actionType !== action.type || FINAL_RUN_STATUSES.has(run.status)) return false;
+    if (run.projectId && run.projectId !== task.projectId) return false;
+    const candidate = reviewHandoffCandidateKey(task.reviewSubjectSha, currentReviewCandidateCycle(task));
+    const previous = reviewHandoffCandidateKey(run.reviewSubjectSha, run.candidateCycle);
+    // History without an exact identity is ambiguous: don't replay a legacy handoff.
+    // Otherwise only that same candidate's notice can suppress a new handoff.
+    return !candidate || !previous || candidate === previous;
   }
   if (!ACTIVE_RUN_STATUSES.has(run.status)) return false;
   if (run.role !== action.role) return false;

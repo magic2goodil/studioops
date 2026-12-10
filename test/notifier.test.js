@@ -400,6 +400,82 @@ test("QA notification enqueue is manifest-idempotent and desktop text is exact-S
   assert.doesNotMatch(notification.body, /127\.0\.0\.1|Users\//);
 });
 
+function taskHandoffState() {
+  return {
+    projects: [{ id: "project_1", key: "demo" }],
+    tasks: [{
+      id: "task_1",
+      projectId: "project_1",
+      title: "Owner review",
+      status: "user_review",
+      reviewSubjectSha: SOURCE_SHA,
+      reviewSubjectCycle: 5,
+    }],
+    runs: [{
+      id: "run_1",
+      projectId: "project_1",
+      taskId: "task_1",
+      actionType: "notify_owner",
+      group: "owner",
+      status: "notified",
+      reviewSubjectSha: SOURCE_SHA,
+      candidateCycle: 5,
+    }],
+  };
+}
+
+test("legacy task notice suppresses a superseded or unbound notice while preserving subjectless pairs", async () => {
+  const state = taskHandoffState();
+  const run = state.runs[0];
+  state.runs.push(
+    { ...run, id: "run_stale_sha", reviewSubjectSha: BASE_SHA },
+    { ...run, id: "run_stale_cycle", candidateCycle: 4 },
+    { ...run, id: "run_unbound", reviewSubjectSha: "" },
+  );
+  const plan = await planNotifications({ state });
+  assert.deepEqual(plan.pending.map((item) => item.id), [run.id]);
+  assert.deepEqual(plan.skipped.map((item) => item.reason), [
+    "review_candidate_changed", "review_candidate_changed", "review_candidate_changed",
+  ]);
+
+  state.tasks[0].reviewSubjectSha = "";
+  assert.deepEqual((await planNotifications({ state })).pending.map((item) => item.id), ["run_unbound"]);
+});
+
+test("legacy task handoff rechecks candidate immediately before delivery and records a current send once", async () => {
+  const state = taskHandoffState();
+  let sent = 0;
+  const sendMac = async () => { sent += 1; };
+  const report = await sendPendingNotifications({
+    state,
+    sendMac,
+    beforeTaskHandoffDelivery: () => { state.tasks[0].reviewSubjectCycle = 6; },
+  });
+  assert.equal(sent, 0);
+  assert.equal(report.sent.length, 0);
+  assert.equal(report.skipped[0].reason, "review_candidate_changed");
+
+  state.tasks[0].reviewSubjectCycle = 5;
+  const delivered = await sendPendingNotifications({ state, sendMac });
+  assert.equal(sent, 1);
+  assert.equal(delivered.sent[0].id, "run_1");
+  assert.ok(state.runs[0].externalNotifiedAt);
+  const repeat = await sendPendingNotifications({ state, sendMac });
+  assert.equal(sent, 1);
+  assert.equal(repeat.sent.length, 0);
+});
+
+test("legacy task handoff skips a notice already marked delivered since planning", async () => {
+  const state = taskHandoffState();
+  const report = await sendPendingNotifications({
+    state,
+    beforeTaskHandoffDelivery: () => { state.runs[0].externalNotifiedAt = "2026-08-17T00:30:00.000Z"; },
+    sendMac: async () => { assert.fail("should not deliver the same notice again"); },
+  });
+  assert.equal(report.sent.length, 0);
+  assert.equal(report.skipped[0].reason, "notification_no_longer_pending");
+});
+
 test("canonical owner-QA outbox suppresses the duplicate legacy bundle notification", async () => {
   const state = qaReadyState();
   enqueueOwnerQaNotificationsInState(state, state.candidates[0], {

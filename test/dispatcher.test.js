@@ -572,6 +572,67 @@ test("project run budgets do not block owner handoffs", () => {
   assert.equal(plan.skipped.length, 0);
 });
 
+test("owner handoff deduplicates exact candidates without suppressing the next candidate", async (t) => {
+  const sha = "a".repeat(40);
+  const cases = [
+    ["first handoff", null, true],
+    ["same SHA and cycle", { reviewSubjectSha: sha, candidateCycle: 5 }, false],
+    ["same SHA, different cycle", { reviewSubjectSha: sha, candidateCycle: 4 }, true],
+    ["different SHA, same cycle", { reviewSubjectSha: "b".repeat(40), candidateCycle: 5 }, true],
+    ["subjectless historical handoff", {}, false],
+    ["stale handoff does not mask missing approvals", { reviewSubjectSha: "b".repeat(40), candidateCycle: 4 }, false, true],
+  ];
+  for (const [name, prior, wantDispatch, missingReview] of cases) {
+    await t.test(name, async () => {
+      const state = fixtureState();
+      state.tasks = [{
+        ...state.tasks[0],
+        status: "user_review",
+        reviewCycle: 7,
+        reviewSubjectSha: sha,
+        reviewSubjectCycle: 5,
+      }];
+      state.projects[0].reviewPipeline = [{ key: "lead", role: "lead-reviewer", required: true }];
+      state.reviews = [{
+        taskId: "task_1",
+        role: "lead-reviewer",
+        stageKey: "lead",
+        cycle: 7,
+        candidateCycle: 5,
+        outcome: "approved",
+        subjectSha: sha,
+      }];
+      if (prior) state.runs.push({
+        id: "run_1",
+        projectId: "project_1",
+        taskId: "task_1",
+        group: "owner",
+        actionType: "notify_owner",
+        status: "notified",
+        externalNotifiedAt: "2026-08-17T00:30:00.000Z",
+        ...prior,
+      });
+      const actions = createSupervisorReport(state).actions;
+      assert.deepEqual(actions.map((action) => action.type), ["notify_owner"]);
+      if (missingReview) {
+        state.reviews = [];
+        assert.deepEqual(createSupervisorReport(state).actions.map((action) => action.type), ["start_review"]);
+      }
+      const plan = planDispatches(state, actions);
+      assert.equal(plan.selected.length, wantDispatch ? 1 : 0);
+      if (!wantDispatch) {
+        assert.equal(plan.skipped[0].reason, missingReview ? "earlier_review_incomplete:lead" : "already_dispatched");
+        return;
+      }
+      const dispatch = await dispatchSupervisorActions(actions, { state });
+      assert.equal(dispatch.runs.length, 1);
+      assert.equal(dispatch.runs[0].reviewSubjectSha, sha);
+      assert.equal(dispatch.runs[0].candidateCycle, 5);
+      assert.equal(planDispatches(state, actions).skipped[0].reason, "already_dispatched");
+    });
+  }
+});
+
 test("global run admission limits workers across projects without hiding owner handoffs", () => {
   const state = fixtureState();
   state.projects.push({ id: "project_2", key: "other", name: "Other" });

@@ -1,6 +1,15 @@
 import { execFile } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
-import { mutateState, readState, findProject, findTask, taskAutomationCircuitIsCurrent } from "./store.js";
+import {
+  currentReviewCandidateCycle,
+  findProject,
+  findTask,
+  mutateState,
+  readState,
+  readStateReadOnly,
+  reviewHandoffCandidateKey,
+  taskAutomationCircuitIsCurrent,
+} from "./store.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   assertCurrentOwnerQaPacket,
@@ -735,13 +744,23 @@ function projectAllowed(run, project, options) {
   return onlyProjects.includes(project?.key) || onlyProjects.includes(project?.id) || onlyProjects.includes(run.projectId);
 }
 
+function isTaskHandoffNotice(run) {
+  return run.status === "notified"
+    && run.group === "owner"
+    && OWNER_NOTIFICATION_ACTIONS.has(run.actionType);
+}
+
+function taskHandoffMatchesCandidate(state, run) {
+  const task = findTask(state, run.taskId);
+  if (!task || task.projectId !== run.projectId) return false;
+  if (!task.reviewSubjectSha && !run.reviewSubjectSha) return true;
+  const candidate = reviewHandoffCandidateKey(task.reviewSubjectSha, currentReviewCandidateCycle(task));
+  return Boolean(candidate && candidate === reviewHandoffCandidateKey(run.reviewSubjectSha, run.candidateCycle));
+}
+
 function needsNotification(run) {
   if (!NOTIFIABLE_STATUSES.has(run.status)) return false;
-  if (
-    run.status === "notified"
-    && run.group === "owner"
-    && OWNER_NOTIFICATION_ACTIONS.has(run.actionType)
-  ) {
+  if (isTaskHandoffNotice(run)) {
     return !run.externalNotifiedAt && notificationRetryReady(run);
   }
   if (run.status === "failed") {
@@ -1074,6 +1093,10 @@ export async function planNotifications(input = {}) {
       skipped.push({ runId: run.id, taskId: run.taskId, reason: "project_filter" });
       continue;
     }
+    if (isTaskHandoffNotice(run) && !taskHandoffMatchesCandidate(state, run)) {
+      skipped.push({ runId: run.id, taskId: run.taskId, reason: "review_candidate_changed" });
+      continue;
+    }
     if (pending.length >= limit) {
       skipped.push({ runId: run.id, taskId: run.taskId, reason: "notifier_limit" });
       continue;
@@ -1090,8 +1113,8 @@ export async function planNotifications(input = {}) {
   };
 }
 
-export async function markNotificationAttempt(itemId, statusPatch, notificationType = "run") {
-  return mutateState(async (state) => {
+export async function markNotificationAttempt(itemId, statusPatch, notificationType = "run", input = {}) {
+  const recordAttempt = (state) => {
     state.events = state.events || [];
     if (notificationType === "qa_bundle") {
       const bundle = (state.qaBundles || []).find((item) => item.id === itemId);
@@ -1145,7 +1168,9 @@ export async function markNotificationAttempt(itemId, statusPatch, notificationT
       createdAt: now,
     });
     return run;
-  }, { operationName: "notification.record_attempt" });
+  };
+  if (input.state) return recordAttempt(input.state);
+  return mutateState(recordAttempt, { operationName: "notification.record_attempt" });
 }
 
 /** A completed outbox attempt may only annotate its original pause episode. */
@@ -1214,18 +1239,35 @@ export async function sendPendingNotifications(input = {}) {
   const sent = [];
   for (const item of plan.pending.filter((entry) => entry.notificationType !== "outbox")) {
     if (input.dryRun) continue;
+    let notification = item.notification;
+    if (isTaskHandoffNotice(item)) {
+      if (typeof input.beforeTaskHandoffDelivery === "function") {
+        await input.beforeTaskHandoffDelivery(item);
+      }
+      // The candidate or delivery state may have changed since the sweep was planned.
+      const currentState = input.state || await readStateReadOnly();
+      const current = (currentState.runs || []).find((run) => run.id === item.id);
+      const skippedReason = !current || !isTaskHandoffNotice(current) || !needsNotification(current)
+        ? "notification_no_longer_pending"
+        : !taskHandoffMatchesCandidate(currentState, current) ? "review_candidate_changed" : "";
+      if (skippedReason) {
+        plan.skipped.push({ runId: item.id, taskId: item.taskId, reason: skippedReason });
+        continue;
+      }
+      notification = notificationFor(currentState, current);
+    }
     try {
-      await (input.sendMac || sendMacNotification)(item.notification);
+      await (input.sendMac || sendMacNotification)(notification);
       sent.push(await markNotificationAttempt(item.id, {
         notificationStatus: "sent",
         notificationChannel: "macos",
-      }, item.notificationType));
+      }, item.notificationType, input));
     } catch (error) {
       sent.push(await markNotificationAttempt(item.id, {
         notificationStatus: "failed",
         notificationChannel: "macos",
         notificationError: error.message,
-      }, item.notificationType));
+      }, item.notificationType, input));
     }
   }
   for (const item of claimed) {
