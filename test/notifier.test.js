@@ -465,6 +465,65 @@ test("legacy task handoff rechecks candidate immediately before delivery and rec
   assert.equal(repeat.sent.length, 0);
 });
 
+test("an unavailable handoff recheck defers only that notice without spending an attempt", async () => {
+  const state = taskHandoffState();
+  const run = state.runs[0];
+  state.runs.push({ ...run, id: "run_next", taskId: "task_next" });
+  state.tasks.push({ ...state.tasks[0], id: "task_next", title: "Next handoff" });
+  const deliveries = [];
+  const result = await sendPendingNotifications({
+    state,
+    beforeTaskHandoffDelivery: (item) => {
+      if (item.id === run.id) throw new Error("transient read failure");
+    },
+    sendMac: async (notification) => { deliveries.push(notification); },
+  });
+  assert.deepEqual(result.skipped, [{ runId: run.id, taskId: run.taskId, reason: "notification_recheck_unavailable" }]);
+  assert.deepEqual(result.sent.map((entry) => entry.id), ["run_next"]);
+  assert.equal(deliveries.length, 1);
+  assert.equal(run.notificationAttempts, undefined);
+  assert.equal(run.externalNotifiedAt, undefined);
+  const retry = await sendPendingNotifications({ state, sendMac: async () => {} });
+  assert.deepEqual(retry.sent.map((entry) => entry.id), [run.id]);
+});
+
+test("durable handoffs reload just the current delivery records after planning", async () => {
+  const isolated = await createHermeticTestEnvironment();
+  try {
+    const source = `
+      import assert from "node:assert/strict";
+      import { mutateState, readState } from ${JSON.stringify(new URL("../src/store.js", import.meta.url).href)};
+      import { sendPendingNotifications } from ${JSON.stringify(new URL("../src/notifier.js", import.meta.url).href)};
+      const fixture = ${JSON.stringify(taskHandoffState())};
+      fixture.tasks.push({ ...fixture.tasks[0], id: "task_next", title: "Next handoff" });
+      fixture.runs.push({ ...fixture.runs[0], id: "run_next", taskId: "task_next" });
+      for (const task of fixture.tasks) {
+        task.status = "in_progress";
+        delete task.reviewSubjectSha;
+        delete task.reviewSubjectCycle;
+      }
+      for (const run of fixture.runs) delete run.reviewSubjectSha;
+      await mutateState(state => Object.assign(state, fixture));
+      const delivered = [];
+      const report = await sendPendingNotifications({
+        beforeTaskHandoffDelivery: async item => {
+          if (item.id !== "run_1") return;
+          await mutateState(state => { state.runs.find(run => run.id === "run_1").externalNotifiedAt = "2026-08-17T00:30:00.000Z"; });
+        },
+        sendMac: async notification => { delivered.push(notification.body); },
+      });
+      assert.deepEqual(delivered, ["Next handoff"]);
+      assert.deepEqual(report.skipped, [{ runId: "run_1", taskId: "task_1", reason: "notification_no_longer_pending" }]);
+      const state = await readState();
+      assert.equal(state.runs.find(run => run.id === "run_1").notificationAttempts, undefined);
+      assert.ok(state.runs.find(run => run.id === "run_next").externalNotifiedAt);
+    `;
+    await promisify(execFile)(process.execPath, ["--input-type=module", "-e", source], { env: isolated.env, timeout: 30_000 });
+  } finally {
+    await isolated.cleanup();
+  }
+});
+
 test("legacy task handoff skips a notice already marked delivered since planning", async () => {
   const state = taskHandoffState();
   const report = await sendPendingNotifications({

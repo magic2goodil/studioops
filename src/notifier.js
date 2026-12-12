@@ -6,10 +6,10 @@ import {
   findTask,
   mutateState,
   readState,
-  readStateReadOnly,
   reviewHandoffCandidateKey,
   taskAutomationCircuitIsCurrent,
 } from "./store.js";
+import { readTaskHandoffDeliveryState } from "./state-database.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   assertCurrentOwnerQaPacket,
@@ -1241,11 +1241,18 @@ export async function sendPendingNotifications(input = {}) {
     if (input.dryRun) continue;
     let notification = item.notification;
     if (isTaskHandoffNotice(item)) {
-      if (typeof input.beforeTaskHandoffDelivery === "function") {
-        await input.beforeTaskHandoffDelivery(item);
+      let currentState;
+      try {
+        if (typeof input.beforeTaskHandoffDelivery === "function") {
+          await input.beforeTaskHandoffDelivery(item);
+        }
+        // The candidate or delivery state may have changed since planning.
+        currentState = input.state || await readTaskHandoffDeliveryState(item.id);
+      } catch {
+        // No delivery occurred. Do not spend an attempt or abandon the sweep.
+        plan.skipped.push({ runId: item.id, taskId: item.taskId, reason: "notification_recheck_unavailable" });
+        continue;
       }
-      // The candidate or delivery state may have changed since the sweep was planned.
-      const currentState = input.state || await readStateReadOnly();
       const current = (currentState.runs || []).find((run) => run.id === item.id);
       const skippedReason = !current || !isTaskHandoffNotice(current) || !needsNotification(current)
         ? "notification_no_longer_pending"
