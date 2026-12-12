@@ -51,6 +51,8 @@ Owner handoff notifications are marked on the run with:
 - `notificationStatus`
 - `notificationChannel`
 
+For SHA-bound task handoffs, dispatch deduplicates by action, full candidate SHA, and candidate cycle. A superseded notice is skipped at planning and rechecked immediately before delivery. A historical handoff without an exact candidate identity still suppresses an ambiguous replay. Canonical QA and release-candidate outbox behavior is separate.
+
 Failed runner notifications are marked with:
 
 - `failureNotifiedAt`

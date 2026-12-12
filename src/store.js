@@ -5659,6 +5659,16 @@ export function currentReviewCandidateCycle(task) {
   return Number(task.reviewSubjectCycle || task.reviewCycle || 0);
 }
 
+export function reviewHandoffCandidateKey(subjectSha, candidateCycle) {
+  const cycle = Number(candidateCycle);
+  if (!Number.isSafeInteger(cycle) || cycle < 1) return "";
+  try {
+    return `${normalizeGitSha(subjectSha, "review subject SHA")}:${cycle}`;
+  } catch {
+    return "";
+  }
+}
+
 export function reviewMatchesCurrentCandidate(task, review) {
   if (review?.invalidatedAt || review?.invalidation) return false;
   const invalidatedIds = new Set((task.evidenceInvalidations || []).flatMap((entry) => entry.invalidationIds || []));

@@ -3084,6 +3084,27 @@ export async function readDatabaseState() {
   return withStateDatabaseRead((db) => readStateSnapshot(db).state);
 }
 
+/** One committed snapshot of the run, task, and project needed for owner delivery. */
+export async function readTaskHandoffDeliveryState(runId) {
+  return withStateDatabaseRead((db) => {
+    const row = db.prepare(`
+      SELECT r.payload AS run_payload, t.payload AS task_payload, p.payload AS project_payload
+      FROM runs r
+      LEFT JOIN tasks t ON t.id = r.task_id AND t.project_id = r.project_id
+      LEFT JOIN projects p ON p.id = r.project_id
+      WHERE r.id = ?
+    `).get(runId);
+    const run = parsePayload(row?.run_payload, null);
+    const task = parsePayload(row?.task_payload, null);
+    const project = parsePayload(row?.project_payload, null);
+    return {
+      runs: run ? [run] : [],
+      tasks: task ? [task] : [],
+      projects: project ? [project] : [],
+    };
+  });
+}
+
 export async function readDatabaseStateReadOnly() {
   assertIsolatedTestEnvironment();
   if (!(await fileExists(DATABASE_FILE))) {

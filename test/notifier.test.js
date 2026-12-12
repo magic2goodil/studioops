@@ -400,6 +400,141 @@ test("QA notification enqueue is manifest-idempotent and desktop text is exact-S
   assert.doesNotMatch(notification.body, /127\.0\.0\.1|Users\//);
 });
 
+function taskHandoffState() {
+  return {
+    projects: [{ id: "project_1", key: "demo" }],
+    tasks: [{
+      id: "task_1",
+      projectId: "project_1",
+      title: "Owner review",
+      status: "user_review",
+      reviewSubjectSha: SOURCE_SHA,
+      reviewSubjectCycle: 5,
+    }],
+    runs: [{
+      id: "run_1",
+      projectId: "project_1",
+      taskId: "task_1",
+      actionType: "notify_owner",
+      group: "owner",
+      status: "notified",
+      reviewSubjectSha: SOURCE_SHA,
+      candidateCycle: 5,
+    }],
+  };
+}
+
+test("legacy task notice suppresses a superseded or unbound notice while preserving subjectless pairs", async () => {
+  const state = taskHandoffState();
+  const run = state.runs[0];
+  state.runs.push(
+    { ...run, id: "run_stale_sha", reviewSubjectSha: BASE_SHA },
+    { ...run, id: "run_stale_cycle", candidateCycle: 4 },
+    { ...run, id: "run_unbound", reviewSubjectSha: "" },
+  );
+  const plan = await planNotifications({ state });
+  assert.deepEqual(plan.pending.map((item) => item.id), [run.id]);
+  assert.deepEqual(plan.skipped.map((item) => item.reason), [
+    "review_candidate_changed", "review_candidate_changed", "review_candidate_changed",
+  ]);
+
+  state.tasks[0].reviewSubjectSha = "";
+  assert.deepEqual((await planNotifications({ state })).pending.map((item) => item.id), ["run_unbound"]);
+});
+
+test("legacy task handoff rechecks candidate immediately before delivery and records a current send once", async () => {
+  const state = taskHandoffState();
+  let sent = 0;
+  const sendMac = async () => { sent += 1; };
+  const report = await sendPendingNotifications({
+    state,
+    sendMac,
+    beforeTaskHandoffDelivery: () => { state.tasks[0].reviewSubjectCycle = 6; },
+  });
+  assert.equal(sent, 0);
+  assert.equal(report.sent.length, 0);
+  assert.equal(report.skipped[0].reason, "review_candidate_changed");
+
+  state.tasks[0].reviewSubjectCycle = 5;
+  const delivered = await sendPendingNotifications({ state, sendMac });
+  assert.equal(sent, 1);
+  assert.equal(delivered.sent[0].id, "run_1");
+  assert.ok(state.runs[0].externalNotifiedAt);
+  const repeat = await sendPendingNotifications({ state, sendMac });
+  assert.equal(sent, 1);
+  assert.equal(repeat.sent.length, 0);
+});
+
+test("an unavailable handoff recheck defers only that notice without spending an attempt", async () => {
+  const state = taskHandoffState();
+  const run = state.runs[0];
+  state.runs.push({ ...run, id: "run_next", taskId: "task_next" });
+  state.tasks.push({ ...state.tasks[0], id: "task_next", title: "Next handoff" });
+  const deliveries = [];
+  const result = await sendPendingNotifications({
+    state,
+    beforeTaskHandoffDelivery: (item) => {
+      if (item.id === run.id) throw new Error("transient read failure");
+    },
+    sendMac: async (notification) => { deliveries.push(notification); },
+  });
+  assert.deepEqual(result.skipped, [{ runId: run.id, taskId: run.taskId, reason: "notification_recheck_unavailable" }]);
+  assert.deepEqual(result.sent.map((entry) => entry.id), ["run_next"]);
+  assert.equal(deliveries.length, 1);
+  assert.equal(run.notificationAttempts, undefined);
+  assert.equal(run.externalNotifiedAt, undefined);
+  const retry = await sendPendingNotifications({ state, sendMac: async () => {} });
+  assert.deepEqual(retry.sent.map((entry) => entry.id), [run.id]);
+});
+
+test("durable handoffs reload just the current delivery records after planning", async () => {
+  const isolated = await createHermeticTestEnvironment();
+  try {
+    const source = `
+      import assert from "node:assert/strict";
+      import { mutateState, readState } from ${JSON.stringify(new URL("../src/store.js", import.meta.url).href)};
+      import { sendPendingNotifications } from ${JSON.stringify(new URL("../src/notifier.js", import.meta.url).href)};
+      const fixture = ${JSON.stringify(taskHandoffState())};
+      fixture.tasks.push({ ...fixture.tasks[0], id: "task_next", title: "Next handoff" });
+      fixture.runs.push({ ...fixture.runs[0], id: "run_next", taskId: "task_next" });
+      for (const task of fixture.tasks) {
+        task.status = "in_progress";
+        delete task.reviewSubjectSha;
+        delete task.reviewSubjectCycle;
+      }
+      for (const run of fixture.runs) delete run.reviewSubjectSha;
+      await mutateState(state => Object.assign(state, fixture));
+      const delivered = [];
+      const report = await sendPendingNotifications({
+        beforeTaskHandoffDelivery: async item => {
+          if (item.id !== "run_1") return;
+          await mutateState(state => { state.runs.find(run => run.id === "run_1").externalNotifiedAt = "2026-08-17T00:30:00.000Z"; });
+        },
+        sendMac: async notification => { delivered.push(notification.body); },
+      });
+      assert.deepEqual(delivered, ["Next handoff"]);
+      assert.deepEqual(report.skipped, [{ runId: "run_1", taskId: "task_1", reason: "notification_no_longer_pending" }]);
+      const state = await readState();
+      assert.equal(state.runs.find(run => run.id === "run_1").notificationAttempts, undefined);
+      assert.ok(state.runs.find(run => run.id === "run_next").externalNotifiedAt);
+    `;
+    await promisify(execFile)(process.execPath, ["--input-type=module", "-e", source], { env: isolated.env, timeout: 30_000 });
+  } finally {
+    await isolated.cleanup();
+  }
+});
+
+test("legacy task handoff skips a notice already marked delivered since planning", async () => {
+  const state = taskHandoffState();
+  const report = await sendPendingNotifications({
+    state,
+    beforeTaskHandoffDelivery: () => { state.runs[0].externalNotifiedAt = "2026-08-17T00:30:00.000Z"; },
+    sendMac: async () => { assert.fail("should not deliver the same notice again"); },
+  });
+  assert.equal(report.sent.length, 0);
+  assert.equal(report.skipped[0].reason, "notification_no_longer_pending");
+});
+
 test("canonical owner-QA outbox suppresses the duplicate legacy bundle notification", async () => {
   const state = qaReadyState();
   enqueueOwnerQaNotificationsInState(state, state.candidates[0], {
