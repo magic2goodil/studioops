@@ -1,4 +1,30 @@
 import { qaDecisionCoordinatesForState } from "./store.js";
+import { createHash } from "node:crypto";
+
+/** Historical receipts remain visible; this projection grants no release authority. */
+function hostedQaStatus(state, candidate, ownerQaPacketDigest, nowMs) {
+  const saved = Array.isArray(candidate?.hostedRc?.qualifications) ? candidate.hostedRc.qualifications.at(-1) : null;
+  const result = (status, reason) => ({ authority: "display_only", status, reason, historicalDigest: saved?.digest || "" });
+  if (!saved) return result("blocked", "qualification_missing");
+  const q = saved.qualification;
+  if (q?.schemaVersion !== "studioops.release-qualification.v1") return result("blocked", "qualification_unsupported");
+  const project = (state.projects || []).find(p => p.id === candidate.projectId);
+  if (!project || q.binding?.projectId !== project.id || q.binding?.candidateId !== candidate.id
+    || q.binding?.integrationSha !== candidate.manifest?.integration?.sha) return result("stale", "candidate_mismatch");
+  if (candidate.invalidation || candidate.qaRevocationIntent || candidate.qaRevocationSettlement
+    || q.revocationGeneration !== candidate.hostedRc.generation) return result("stale", "revoked");
+  if (q.policyDigest !== project.hostedRc?.activePolicyDigest
+    || saved.projectPolicyGeneration !== project.hostedRc?.generation) return result("stale", "policy_mismatch");
+  if (!ownerQaPacketDigest || q.ownerPacketDigest !== ownerQaPacketDigest) return result("stale", "owner_packet_changed");
+  const ids = new Set((candidate.manifest?.sources || []).flatMap(s => (s.reviews || []).map(r => r.id)));
+  if (ids.size > 128) return result("blocked", "history_limit");
+  const reviews = (state.reviews || []).filter(r => ids.has(r.id)).sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    .map(row => ({ id: row.id, payloadDigest: createHash("sha256").update(JSON.stringify(row)).digest("hex") }));
+  if (JSON.stringify(saved.reviewState) !== JSON.stringify(reviews)) return result("stale", "review_changed");
+  const expiresAt = Date.parse(q.expiresAt);
+  if (!Number.isFinite(expiresAt) || expiresAt <= nowMs) return result("stale", "evidence_stale");
+  return result("qualified", "qualified");
+}
 
 const QA_DECISION_TASK_STATUSES = new Set([
   "qa_review",
@@ -53,6 +79,7 @@ export function buildQaReviewList(state, options = {}) {
     return {
       task,
       actionable,
+      hostedQa: hostedQaStatus(state, candidate, ownerQaPacketDigest, options.nowMs ?? Date.now()),
       qaBundleId: actionable ? bundle.id : "",
       candidateId: actionable ? coordinates.candidateId : "",
       manifestDigest: actionable ? coordinates.manifestDigest : "",
@@ -77,6 +104,7 @@ export function buildQaReviewList(state, options = {}) {
       return {
         bundle,
         actionable: true,
+        hostedQa: hostedQaStatus(state, candidate, ownerQaPacketDigest, options.nowMs ?? Date.now()),
         candidateId: coordinates.candidateId,
         manifestDigest: coordinates.manifestDigest,
         integrationSha: coordinates.integrationSha,

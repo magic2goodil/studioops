@@ -710,3 +710,33 @@ test("review discovery never exposes stale or corrupt packet authority as action
     }
   }
 });
+
+test("hosted QA visibility retains historical receipts and detects current packet drift without granting authority", () => {
+  const legacy = fixtureState();
+  legacy.candidates[0].hostedRc = { qualifications: {} };
+  assert.equal(buildQaReviewList(legacy).tasks[0].hostedQa.status, "blocked");
+  const state = fixtureState();
+  const candidate = state.candidates[0], project = state.projects[0];
+  const policyDigest = `sha256:${"d".repeat(64)}`;
+  project.hostedRc = { activePolicyDigest: policyDigest, generation: 2 };
+  const reviewIds = new Set(candidate.manifest.sources.flatMap(s => s.reviews.map(r => r.id)));
+  const reviewState = state.reviews.filter(r => reviewIds.has(r.id)).sort((a,b) => a.id < b.id ? -1 : 1)
+    .map(row => ({ id: row.id, payloadDigest: createHash("sha256").update(JSON.stringify(row)).digest("hex") }));
+  candidate.hostedRc = { generation: 0, qualifications: [{ digest: `sha256:${"e".repeat(64)}`,
+    projectPolicyGeneration: 2, reviewState, qualification: {
+      schemaVersion: "studioops.release-qualification.v1", binding: { projectId: candidate.projectId, candidateId: candidate.id, integrationSha: candidate.manifest.integration.sha },
+      ownerPacketDigest: candidate.qaPacket.packetDigest, policyDigest, revocationGeneration: 0,
+      expiresAt: new Date(Date.now() + 60000).toISOString(),
+    } }] };
+  const before = structuredClone(candidate);
+  const current = buildQaReviewList(state);
+  assert.equal(current.tasks[0].hostedQa.status, "qualified");
+  assert.equal(current.tasks[0].hostedQa.authority, "display_only");
+  state.tasks[0].expectedOutcome = "Requirements changed after the exact owner packet";
+  const stale = buildQaReviewList(state);
+  assert.equal(stale.tasks[0].actionable, false);
+  assert.equal(stale.tasks[0].hostedQa.status, "stale");
+  assert.equal(stale.tasks[0].hostedQa.reason, "owner_packet_changed");
+  assert.equal(stale.tasks[0].hostedQa.historicalDigest, before.hostedRc.qualifications[0].digest);
+  assert.deepEqual(candidate, before);
+});

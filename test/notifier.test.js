@@ -400,6 +400,64 @@ test("QA notification enqueue is manifest-idempotent and desktop text is exact-S
   assert.doesNotMatch(notification.body, /127\.0\.0\.1|Users\//);
 });
 
+function taskHandoffState() {
+  return {
+    projects: [{ id: "project_1", key: "demo" }],
+    tasks: [{
+      id: "task_1",
+      projectId: "project_1",
+      title: "Owner review",
+      status: "user_review",
+      reviewSubjectSha: SOURCE_SHA,
+      reviewSubjectCycle: 5,
+    }],
+    runs: [{
+      id: "run_1",
+      projectId: "project_1",
+      taskId: "task_1",
+      actionType: "notify_owner",
+      group: "owner",
+      status: "notified",
+      reviewSubjectSha: SOURCE_SHA,
+      candidateCycle: 5,
+    }],
+  };
+}
+
+test("legacy task notices expose stale candidate diagnostics and hold all unclaimed handoffs", async () => {
+  const state = taskHandoffState(), run = state.runs[0];
+  state.runs.push({ ...run, id: "run_stale", reviewSubjectSha: BASE_SHA });
+  const plan = await planNotifications({ state });
+  assert.deepEqual(plan.pending, []);
+  assert.deepEqual(plan.skipped.map(item=>item.reason), ["handoff_delivery_held", "review_candidate_changed"]);
+  state.tasks[0].reviewSubjectSha="";run.reviewSubjectSha="";
+  assert.equal((await planNotifications({state})).skipped[0].reason,"handoff_delivery_held");
+});
+
+test("ambiguous legacy delivery bookkeeping never retries or races an external send", async () => {
+  const state=taskHandoffState(), run=state.runs[0];
+  state.notificationOutbox=[];
+  Object.assign(run,{notificationStatus:"failed",notificationAttempts:1,
+    notificationError:"Receipt persistence failed after the transport returned",notificationRetryNotBefore:"2020-01-01T00:00:00.000Z"});
+  const before=structuredClone(state);let sends=0;
+  const input={state,sendMac:async()=>{sends++;throw new Error("Unclaimed handoff must not reach the transport");}};
+  const [left,right]=await Promise.all([sendPendingNotifications(input),sendPendingNotifications(input)]);
+  assert.equal(sends,0);assert.equal(left.sent.length,0);assert.equal(right.sent.length,0);
+  assert.equal(left.skipped[0].reason,"handoff_delivery_held");assert.deepEqual(state,before);
+  await sendPendingNotifications(input);assert.equal(sends,0);assert.deepEqual(state,before);
+});
+
+test("held task handoffs do not suppress normal worker-failure notices", async () => {
+  const state=taskHandoffState();
+  state.runs.push({...state.runs[0],id:"run_failure",group:"builder",actionType:"start_builder",status:"failed",notes:"Synthetic worker failure"});
+  const delivered=[];
+  const report=await sendPendingNotifications({state,sendMac:async item=>{delivered.push(item.title);}});
+  assert.deepEqual(report.sent.map(item=>item.id),["run_failure"]);
+  assert.deepEqual(delivered,["StudioOps run failed"]);
+  assert.equal(state.runs[0].notificationAttempts,undefined);
+  assert.ok(state.runs[1].failureNotifiedAt);
+});
+
 test("canonical owner-QA outbox suppresses the duplicate legacy bundle notification", async () => {
   const state = qaReadyState();
   enqueueOwnerQaNotificationsInState(state, state.candidates[0], {

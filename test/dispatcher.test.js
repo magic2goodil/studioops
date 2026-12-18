@@ -62,6 +62,55 @@ function executionRecoveryFixture() {
   return { state, action };
 }
 
+test("dependency admission holds legacy nonlocal links without disclosing foreign task data", async (t) => {
+  for (const status of ["approved", "merged", "deployed", "done", "closed", "ready", "blocked", "in_progress"]) {
+    await t.test(status, () => {
+      const { state, action } = executionRecoveryFixture();
+      state.projects.push({ id: "project_other", key: "other-fixture", name: "Other fixture" });
+      state.tasks[0].dependsOnTaskIds = ["task_foreign"];
+      state.tasks[0].readinessEnforced = true;
+      state.tasks.push({ id: "task_foreign", projectId: "project_other", title: "Private foreign fixture title", status });
+      const before = structuredClone(state);
+      const held = createSupervisorReport(state, { all: true }).actions.find((item) => item.taskId === action.taskId);
+      assert.equal(held.type, "waiting_on_dependency");
+      assert.match(held.reason, /every dependency must resolve within this project/);
+      assert.deepEqual(held.dependencies, []);
+      assert.equal(held.readiness, null);
+      assert.doesNotMatch(JSON.stringify(held), /task_foreign|Private foreign fixture title|project_other|other-fixture/);
+      for (const requested of [action, { ...action, type: "notify_owner", role: "owner" }]) {
+        const plan = planDispatches(state, [requested]);
+        assert.equal(plan.selected.length, 0);
+        assert.equal(plan.skipped[0].reason, "dependency_project_scope_invalid");
+      }
+      assert.deepEqual(state, before);
+    });
+  }
+  for (const links of [["task_missing"], "task_missing"]) {
+    const { state, action } = executionRecoveryFixture();
+    state.tasks[0].dependsOnTaskIds = links;
+    assert.equal(planDispatches(state, [action]).skipped[0].reason, "dependency_project_scope_invalid");
+    const held = createSupervisorReport(state, { all: true }).actions.find((item) => item.taskId === action.taskId);
+    assert.equal(held.type, "waiting_on_dependency");
+  }
+});
+
+test("dependency admission preserves project-local complete and unsettled routing", () => {
+  for (const taskStatus of ["ready", "blocked"]) {
+    for (const status of ["approved", "merged", "deployed", "done", "closed", "ready", "blocked"]) {
+      const { state } = executionRecoveryFixture();
+      state.tasks[0].status = taskStatus;
+      state.tasks[0].dependsOnTaskIds = ["task_dependency"];
+      state.tasks.push({ id: "task_dependency", projectId: "project_1", title: "Local fixture dependency", status });
+      const complete = ["approved", "merged", "deployed", "done", "closed"].includes(status);
+      const action = createSupervisorReport(state, { all: true }).actions.find((item) => item.taskId === "task_1");
+      assert.equal(action.type, complete ? taskStatus === "ready" ? "start_builder" : "unblock_task"
+        : taskStatus === "ready" ? "waiting_on_dependency" : "blocked");
+      assert.deepEqual(action.dependencies, [{ id: "task_dependency", status, title: "Local fixture dependency" }]);
+      assert.equal(planDispatches(state, [action]).selected.length, complete ? 1 : 0);
+    }
+  }
+});
+
 test("exhausted stage is rejected before creating a run and reconciles one blocker", async () => {
   const { state, action } = executionRecoveryFixture();
   state.runs.push({ id: "run_1", taskId: "task_1", projectId: "project_1", status: "failed", group: "builder", role: "builder", attemptKey: "task_1:0:start_builder:builder", attempt: 1 });
@@ -570,6 +619,67 @@ test("project run budgets do not block owner handoffs", () => {
   assert.equal(plan.selected.length, 1);
   assert.equal(plan.selected[0].group, "owner");
   assert.equal(plan.skipped.length, 0);
+});
+
+test("owner handoff deduplicates exact candidates without suppressing the next candidate", async (t) => {
+  const sha = "a".repeat(40);
+  const cases = [
+    ["first handoff", null, true],
+    ["same SHA and cycle", { reviewSubjectSha: sha, candidateCycle: 5 }, false],
+    ["same SHA, different cycle", { reviewSubjectSha: sha, candidateCycle: 4 }, true],
+    ["different SHA, same cycle", { reviewSubjectSha: "b".repeat(40), candidateCycle: 5 }, true],
+    ["subjectless historical handoff", {}, false],
+    ["stale handoff does not mask missing approvals", { reviewSubjectSha: "b".repeat(40), candidateCycle: 4 }, false, true],
+  ];
+  for (const [name, prior, wantDispatch, missingReview] of cases) {
+    await t.test(name, async () => {
+      const state = fixtureState();
+      state.tasks = [{
+        ...state.tasks[0],
+        status: "user_review",
+        reviewCycle: 7,
+        reviewSubjectSha: sha,
+        reviewSubjectCycle: 5,
+      }];
+      state.projects[0].reviewPipeline = [{ key: "lead", role: "lead-reviewer", required: true }];
+      state.reviews = [{
+        taskId: "task_1",
+        role: "lead-reviewer",
+        stageKey: "lead",
+        cycle: 7,
+        candidateCycle: 5,
+        outcome: "approved",
+        subjectSha: sha,
+      }];
+      if (prior) state.runs.push({
+        id: "run_1",
+        projectId: "project_1",
+        taskId: "task_1",
+        group: "owner",
+        actionType: "notify_owner",
+        status: "notified",
+        externalNotifiedAt: "2026-08-17T00:30:00.000Z",
+        ...prior,
+      });
+      const actions = createSupervisorReport(state).actions;
+      assert.deepEqual(actions.map((action) => action.type), ["notify_owner"]);
+      if (missingReview) {
+        state.reviews = [];
+        assert.deepEqual(createSupervisorReport(state).actions.map((action) => action.type), ["start_review"]);
+      }
+      const plan = planDispatches(state, actions);
+      assert.equal(plan.selected.length, wantDispatch ? 1 : 0);
+      if (!wantDispatch) {
+        assert.equal(plan.skipped[0].reason, missingReview ? "earlier_review_incomplete:lead" : "already_dispatched");
+        return;
+      }
+      const dispatch = await dispatchSupervisorActions(actions, { state });
+      assert.equal(dispatch.runs.length, 1);
+      assert.equal(dispatch.runs[0].reviewSubjectSha, sha);
+      assert.equal(dispatch.runs[0].candidateCycle, 5);
+      assert.equal(planDispatches(state, actions).skipped[0].reason, "already_dispatched");
+    });
+  }
 });
 
 test("global run admission limits workers across projects without hiding owner handoffs", () => {

@@ -14,6 +14,7 @@ import {
   reviewStagesForTask,
   projectUsesLocalWorkflow,
   taskHasExactReviewSubject,
+  taskDependenciesAreProjectLocal,
   VALID_STATUSES,
 } from "./store.js";
 import {
@@ -55,9 +56,9 @@ function reviewCommand(task, stage) {
 }
 
 function dependenciesForTask(state, task) {
-  return (task.dependsOnTaskIds || [])
+  return (Array.isArray(task.dependsOnTaskIds) ? task.dependsOnTaskIds : [])
     .map((taskId) => state.tasks.find((candidate) => candidate.id === taskId))
-    .filter(Boolean);
+    .filter((dependency) => dependency && dependency.projectId === task.projectId);
 }
 
 function incompleteDependencies(state, task) {
@@ -205,7 +206,8 @@ function actionBase(state, task, type, role, reason, options = {}) {
       status: dependency.status,
       title: dependency.title,
     })),
-    readiness: task.readinessEnforced === true ? evaluateTaskReadiness(task, state) : null,
+    readiness: task.readinessEnforced === true && taskDependenciesAreProjectLocal(state, task)
+      ? evaluateTaskReadiness(task, state) : null,
   };
 }
 
@@ -238,6 +240,11 @@ function taskActions(state, task, options = {}) {
   const project = projectForTask(state, task);
   if (!project) {
     return [actionBase(state, task, "repair_task_project", "owner", "Task is attached to a missing project.", options)];
+  }
+
+  if (!taskDependenciesAreProjectLocal(state, task)) {
+    return [actionBase(state, task, "waiting_on_dependency", "",
+      "Task is held: every dependency must resolve within this project. Repair the relationship before dispatch.", options)];
   }
 
   const hasChildren = (state.tasks || []).some((candidate) => candidate.parentTaskId === task.id);

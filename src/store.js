@@ -66,6 +66,7 @@ import {
   recordCurrentTaskOperation,
   dependencyGraphErrorsInState,
   validateTaskRelationshipsInState,
+  taskRelationshipError,
   readPrerequisiteFailureRecovery,
   writeDatabaseState,
   admitCompletedReviewCreditRetirement,
@@ -230,6 +231,14 @@ export function evaluateTaskReadiness(task = {}, state = null) {
 
 export function dependencyGraphErrors(state, task) {
   return dependencyGraphErrorsInState(state, task);
+}
+
+export function taskDependenciesAreProjectLocal(state, task) {
+  const ids = task.dependsOnTaskIds ?? [];
+  return Array.isArray(ids) && ids.every((id) => (
+    typeof id === "string" && typeof task.projectId === "string" && task.projectId.length > 0
+    && (state.tasks || []).some((dependency) => dependency.id === id && dependency.projectId === task.projectId)
+  ));
 }
 
 export function completionEvidenceForTask(state, task = {}) {
@@ -2139,7 +2148,7 @@ export async function addTask(input) {
     if (!title) throw new Error("Task title is required.");
     const parentTaskId = String(input.parentTaskId || input.parent || input.epic || "").trim();
     const dependsOnTaskIds = normalizeList(input.dependsOnTaskIds || input.dependsOn || input.dependencies);
-    validateTaskRelationships(state, "", parentTaskId, dependsOnTaskIds);
+    validateTaskRelationships(state, "", parentTaskId, dependsOnTaskIds, project.id);
     const architectureApproved = normalizeBoolean(input.architectureApproved, false);
     const requestedArchitectureParentTaskId = String(input.architectureParentTaskId || "").trim();
     const architectureParentTaskId = architectureApproved
@@ -2989,7 +2998,7 @@ export async function updateTask(taskId, patch) {
         body: `Explicit component remap: ${remapped.record.reason}\nPrevious scope digest: ${remapped.record.previousDigest}\nNew scope digest: ${remapped.record.nextDigest}\nEditable paths: ${remapped.record.nextScope.join(", ")}`,
         createdAt: recordedAt });
     }
-    validateTaskRelationships(state, task.id, task.parentTaskId, task.dependsOnTaskIds || []);
+    validateTaskRelationships(state, task.id, task.parentTaskId, task.dependsOnTaskIds || [], task.projectId, aggregateBeforePatch);
     if (Object.prototype.hasOwnProperty.call(patch, "attachments")) {
       task.attachments = normalizeAttachments(patch.attachments);
     }
@@ -3299,7 +3308,9 @@ function assertArchitectureDependencyGraph(state, parent, childTasks) {
       const dependency = findTask(state, dependencyId);
       if (!dependency) throw new Error(`Unknown dependency task: ${dependencyId}`);
       if (dependency.projectId !== parent.projectId) {
-        throw new Error(`Architecture child ${child.id} depends on a task from another project.`);
+        throw taskRelationshipError("cross_project_dependency", `Architecture child ${child.id} depends on a task from another project.`,
+          { parentTaskId: parent.id, sourceTaskId: child.id, sourceProjectId: child.projectId,
+            dependencyTaskId: dependency.id, targetProjectId: dependency.projectId });
       }
     }
   }
@@ -3322,9 +3333,13 @@ function assertArchitectureDependencyGraph(state, parent, childTasks) {
   for (const child of childTasks) visit(child.id);
 }
 
-function completedArchitectureGraphIsValid(state, parent) {
+export function architectureGraphValidityInState(state, parentOrTaskId) {
+  const parent = typeof parentOrTaskId === "string" ? findTask(state, parentOrTaskId) : parentOrTaskId;
+  const invalid = (code, diagnostic = {}) => ({ valid: false, code, parentTaskId: parent?.id || "", ...diagnostic });
+  if (!parent) return invalid("unknown_architecture_parent");
   const decisionTaskIds = parent.architectureDecisionTaskIds || [];
-  if (!decisionTaskIds.length || new Set(decisionTaskIds).size !== decisionTaskIds.length) return false;
+  if (!decisionTaskIds.length) return invalid("empty_decision_graph");
+  if (new Set(decisionTaskIds).size !== decisionTaskIds.length) return invalid("duplicate_decision_task");
   const childTasks = decisionTaskIds.map((id) => findTask(state, id));
   if (childTasks.some((child) => (
     !child
@@ -3334,7 +3349,7 @@ function completedArchitectureGraphIsValid(state, parent) {
     || !child.architectureRequired
     || child.architectureStatus !== "inherited"
     || missingArchitectureChildContractFields(child).length
-  ))) return false;
+  ))) return invalid("architecture_child_invalid");
 
   const governedChildIds = (state.tasks || [])
     .filter((child) => child.architectureParentTaskId === parent.id)
@@ -3344,14 +3359,18 @@ function completedArchitectureGraphIsValid(state, parent) {
   if (
     governedChildIds.length !== recordedChildIds.length
     || governedChildIds.some((id, index) => id !== recordedChildIds[index])
-  ) return false;
+  ) return invalid("architecture_child_set_mismatch");
 
   try {
     assertArchitectureDependencyGraph(state, parent, childTasks);
-  } catch {
-    return false;
+  } catch (error) {
+    return invalid(error.code || "architecture_dependency_graph_invalid", error.diagnostic || {});
   }
-  return true;
+  return { valid: true, code: "valid", parentTaskId: parent.id };
+}
+
+function completedArchitectureGraphIsValid(state, parent) {
+  return architectureGraphValidityInState(state, parent).valid;
 }
 
 export function completeArchitectureInState(state, taskId, input = {}) {
@@ -5585,8 +5604,8 @@ export function findTask(state, taskId) {
   return state.tasks.find((task) => task.id === taskId) || null;
 }
 
-function validateTaskRelationships(state, taskId, parentTaskId, dependsOnTaskIds) {
-  return validateTaskRelationshipsInState(state, taskId, parentTaskId, dependsOnTaskIds);
+function validateTaskRelationships(state, taskId, parentTaskId, dependsOnTaskIds, projectId = "", previousTask = null) {
+  return validateTaskRelationshipsInState(state, taskId, parentTaskId, dependsOnTaskIds, projectId, previousTask);
 }
 
 function stageSearchText(stage) {
@@ -5657,6 +5676,16 @@ function currentReviewCycle(task) {
 
 export function currentReviewCandidateCycle(task) {
   return Number(task.reviewSubjectCycle || task.reviewCycle || 0);
+}
+
+export function reviewHandoffCandidateKey(subjectSha, candidateCycle) {
+  const cycle = Number(candidateCycle);
+  if (!Number.isSafeInteger(cycle) || cycle < 1) return "";
+  try {
+    return `${normalizeGitSha(subjectSha, "review subject SHA")}:${cycle}`;
+  } catch {
+    return "";
+  }
 }
 
 export function reviewMatchesCurrentCandidate(task, review) {
