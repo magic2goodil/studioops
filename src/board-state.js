@@ -1,5 +1,6 @@
 import { buildOwnerInbox } from "./owner-inbox.js";
 import { qaDecisionCoordinatesForState } from "./store.js";
+import { buildQaReviewList } from "./qa-review-list.js";
 
 // Presentation only. Mutations and QA decisions must validate current database
 // authority; a board summary is never an authorization receipt.
@@ -27,6 +28,7 @@ function select(value, fields) {
 
 export function buildBoardState(state) {
   const inbox = buildOwnerInbox(state);
+  const qa = buildQaReviewList(state);
   return {
     schemaVersion: "studioops.board.v1",
     meta: select(state.meta || {}, ["updatedAt", "storageBackend"]),
@@ -48,6 +50,10 @@ export function buildBoardState(state) {
       tasks: (bundle.tasks || []).map((task) => select(task, ["id", "title"])),
     })),
     qaDecisionCoordinates: qaDecisionCoordinatesForState(state),
+    hostedQaStatus: {
+      tasks: Object.fromEntries(qa.tasks.map(row => [row.task.id, row.hostedQa])),
+      bundles: Object.fromEntries(qa.bundles.map(row => [row.bundle.id, row.hostedQa])),
+    },
     // The legacy inbox duplicates every record in groups and items. The board
     // already renders groups; retain its fallback key without duplicating data.
     ownerInbox: { ...inbox, items: [] },

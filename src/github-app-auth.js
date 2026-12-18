@@ -14,7 +14,6 @@ const GITHUB_API_BASE = "https://api.github.com";
 const GITHUB_API_VERSION = "2022-11-28";
 const GITHUB_API_TIMEOUT_MS = 30_000;
 const TOKEN_REDACTION = "[REDACTED_GITHUB_APP_TOKEN]";
-
 const ROLE_PERMISSIONS = {
   builder: {
     contents: "write",
@@ -57,6 +56,13 @@ const ROLE_PERMISSIONS = {
     issues: "write",
     pull_requests: "write",
   },
+  "qa-integration-worker": {
+    checks: "read",
+    statuses: "read",
+    contents: "write",
+    issues: "write",
+    pull_requests: "write",
+  },
   default: {
     contents: "write",
     issues: "write",
@@ -87,6 +93,7 @@ function resolvePath(value, fallback) {
 
 function normalizeRole(value) {
   const normalized = String(value || "").trim().toLowerCase().replaceAll("_", "-");
+  if (["qa-integration", "qa-integration-worker"].includes(normalized)) return "qa-integration-worker";
   if (normalized.includes("backend")) return "backend-reviewer";
   if (normalized.includes("frontend")) return "frontend-reviewer";
   if (normalized.includes("accessibility") || normalized.includes("a11y")) return "accessibility-reviewer";
@@ -365,7 +372,7 @@ async function loadConfiguredApp(credentialsDir, role, appOptions = {}) {
     if (!isMissingPathError(error)) throw error;
   }
 
-  const fallbackCandidates = unique([defaultRole, "default"]);
+  const fallbackCandidates = unique([defaultRole, role === "qa-integration-worker" ? "builder" : "", "default"]);
   for (const key of fallbackCandidates) {
     const app = await loadAppAt(credentialsDir, key);
     if (app) return app;
@@ -564,18 +571,30 @@ export async function prepareGitHubAppAuth(run, input = {}) {
     throw error;
   }
   const permissions = permissionsForRole(role);
-  const accessToken = await githubJson(
-    `/app/installations/${encodeURIComponent(installation.id)}/access_tokens`,
-    {
-      method: "POST",
-      token: jwt,
-      timeoutMs: requestTimeoutMs,
-      body: {
-        repositories: [repo.name],
-        permissions,
+  let accessToken;
+  try {
+    accessToken = await githubJson(
+      `/app/installations/${encodeURIComponent(installation.id)}/access_tokens`,
+      {
+        method: "POST",
+        token: jwt,
+        timeoutMs: requestTimeoutMs,
+        body: {
+          repositories: [repo.name],
+          permissions,
+        },
       },
-    },
-  );
+    );
+  } catch (error) {
+    if (Number(error?.status) === 403) {
+      const permissionError = new Error(
+        `github_app_permissions_not_approved: GitHub rejected the requested ${role} installation token permissions for ${repo.owner}/${repo.name}. Verify the App's permission ceiling and approve any pending installation permission update, then mint a fresh token. Personal credentials and cached-token fallback are disabled.`,
+      );
+      permissionError.code = "github_app_permissions_not_approved";
+      throw permissionError;
+    }
+    throw error;
+  }
   if (!accessToken.token) throw new Error(`GitHub App installation ${installation.id} did not return an access token.`);
   if (!accessToken.expires_at || Date.parse(accessToken.expires_at) <= Date.now()) {
     throw new Error(`GitHub App installation ${installation.id} returned an expired or invalid token.`);

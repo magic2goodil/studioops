@@ -4,6 +4,7 @@ const state = {
   qaBundles: [],
   workerHealth: {},
   qaDecisionCoordinates: { tasks: {}, bundles: {} },
+  hostedQaStatus: { tasks: {}, bundles: {} },
   ownerInbox: {
     count: 0,
     totalCount: 0,
@@ -391,6 +392,7 @@ async function loadState() {
   state.tasks = data.tasks || [];
   state.qaBundles = data.qaBundles || [];
   state.qaDecisionCoordinates = data.qaDecisionCoordinates || { tasks: {}, bundles: {} };
+  state.hostedQaStatus = data.hostedQaStatus || { tasks: {}, bundles: {} };
   state.ownerInbox = data.ownerInbox || {
     count: 0,
     totalCount: 0,
@@ -877,6 +879,19 @@ function renderProjectSettings() {
   `;
 }
 
+function hostedQaMessage(record) {
+  const messages = {
+    qualification_missing: "Hosted QA receipt: not recorded",
+    owner_packet_changed: "Hosted QA receipt: stale after requirements or owner review changed",
+    review_changed: "Hosted QA receipt: stale after review changed",
+    evidence_stale: "Hosted QA receipt: expired",
+    policy_mismatch: "Hosted QA receipt: current policy differs",
+    revoked: "Hosted QA receipt: revoked",
+    qualified: "Hosted QA receipt: current",
+  };
+  return messages[record?.reason] || "Hosted QA receipt: unavailable";
+}
+
 function renderQaReviewPanel() {
   const project = selectedProject();
   if (!project) {
@@ -909,6 +924,7 @@ function renderQaReviewPanel() {
           </div>
           <p>${escapeHtml(bundle.integrationBranch || "QA branch")} · ${escapeHtml((bundle.integrationCommit || "").slice(0, 10))}</p>
           <p class="muted-note">Owner review packet <code>${escapeHtml(packetDigest.slice(0, 19) || "unavailable")}</code></p>
+          <p class="muted-note">${escapeHtml(hostedQaMessage(state.hostedQaStatus.bundles[bundle.id]))}</p>
           ${presentation.revocationPending
     ? `<span class="empty-pill">QA revocation pending</span>`
     : presentation.releaseReady
@@ -964,6 +980,7 @@ function renderQaReviewPanel() {
                 <span class="task-id-pill">${escapeHtml(task.id)}</span>
                 <strong>${escapeHtml(task.title)}</strong>
                 <small>${escapeHtml(task.branchName || "No branch")} ${task.prUrl ? "· PR linked" : "· No PR"}</small>
+                <small>${escapeHtml(hostedQaMessage(state.hostedQaStatus.tasks[task.id]))}</small>
               </button>
               ${qaBranchMeta}
             </article>

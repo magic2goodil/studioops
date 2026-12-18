@@ -46,6 +46,7 @@ This creates manifests for:
 - `MC Accessibility Reviewer`
 - `MC Lead Reviewer`
 - `MC Promotion Worker`
+- `StudioOps QA Integration Worker`
 
 Separate role apps create clearer GitHub audit trails, but they also mean more app registrations, installations, private keys, and installation tokens to rotate and monitor.
 
@@ -58,6 +59,38 @@ The manifest requests:
 - `issues: write` for PR comments and labels
 - `checks: read` and `actions: read` for CI/status inspection
 - `metadata: read`, required by GitHub Apps
+
+Registration permissions are a ceiling. Each installation token explicitly requests a narrower profile for one target repository. [GitHub documents the repository and permission limits of installation tokens](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app).
+
+| Token profile | Requested repository permissions |
+| --- | --- |
+| Ordinary builder | Contents, Issues and Pull requests: write |
+| Specialist/lead reviewer | Existing Contents, Issues and Pull requests: write; Actions and Checks: read |
+| QA integration | Contents, Issues and Pull requests: write; Checks and Commit statuses: read |
+| Promotion worker | Existing Contents, Issues and Pull requests: write |
+| Owner QA verification | Contents: read |
+
+QA integration needs its existing writes to publish immutable candidate branches and PRs. Its token does not request Actions write, workflow-file write or administration. If a dedicated QA App is absent, the configured builder/default App can provide the identity, while token minting still uses the QA-specific profile. Ordinary builder tokens do not inherit QA check/status read permissions.
+
+No generated registration or worker token requests workflow-file write permission. QA inspection keeps its separate Checks and Commit statuses read profile. A future workflow publishing boundary must validate final repository/ref/changed paths and keep any elevated credential outside the builder.
+
+### Updating Existing Apps
+
+Source changes do not update an existing GitHub App or approve an installation. An App owner must separately:
+
+1. Review the intended role's registration ceiling. QA inspection needs **Checks: read** and **Commit statuses: read** on its dedicated App or configured builder/default identity.
+2. Save the App permission change and approve any pending installation update for the intended repository.
+3. Start a new authorized invocation so it mints a fresh repository-scoped token. Previously minted tokens do not acquire new grants.
+
+GitHub denial or revocation fails closed. A token-minting `403` reports the permission approval/fresh-token requirement without echoing the token or JWT. Protected PR inspection denial retains the prior candidate branch, commit, PR and source snapshot, then reports a bounded retry command. It does not reinterpret that old candidate as newly reviewed source.
+
+After the permission change is separately approved, retry the existing candidate through the normal QA workflow:
+
+```bash
+npm run qa-integrate -- --project example-app --force
+```
+
+`--force` skips only the StudioOps retry cooldown. It does not force-push, merge, bypass checks/reviews or deploy. Failed GitHub App inspection never retries with personal `gh`, PAT or SSH credentials; the legacy local-fallback option is disabled. To roll back a permission change, first stop the affected worker, then revoke the dedicated App grant. Preserved candidate branches and PRs remain audit evidence.
 
 Webhooks are not requested by default. StudioOps can add webhook handling later if we use a public endpoint or tunnel and want GitHub to actively push events into the local task board.
 
@@ -81,7 +114,7 @@ When the runner claims a builder or reviewer run, it:
 - reads the role's app metadata from `~/.codex/studioops/credentials/github-apps/`
 - signs a GitHub App JWT with the local private key
 - resolves the app installation for the run's `github.com` repository
-- creates a repository-scoped installation token with only the role permissions needed for branch, PR, comment, and review activity
+- creates a repository-scoped installation token with only the role permissions needed for branch, PR, comment, review activity
 - passes the token to child Codex runs as `GH_TOKEN` and `GITHUB_TOKEN` so `gh pr create`, comments, and reviews use the app identity
 - passes the token to `git` through `GIT_ASKPASS`, not through command arguments or remote URLs
 - rewrites GitHub SSH remotes to HTTPS for the child process only, so `git push origin ...` uses HTTPS without changing persistent remotes
@@ -154,6 +187,7 @@ With `npm run setup-github-role-apps`, StudioOps looks for these directories:
 - `accessibility-reviewer`
 - `lead-reviewer`
 - `promotion-worker`
+- `qa-integration-worker`
 
 You can override the mapping in `studioops.config.md`:
 
@@ -162,12 +196,13 @@ You can override the mapping in `studioops.config.md`:
   "credentialsDir": "~/.codex/studioops/credentials/github-apps",
   "defaultRole": "default",
   "roleMap": {
-    "builder": "default",
+    "builder": "builder",
     "backend-reviewer": "backend-reviewer",
     "frontend-reviewer": "frontend-reviewer",
     "accessibility-reviewer": "accessibility-reviewer",
     "lead-reviewer": "lead-reviewer",
-    "promotion-worker": "promotion-worker"
+    "promotion-worker": "promotion-worker",
+    "qa-integration-worker": "qa-integration-worker"
   }
 }
 ```

@@ -3084,33 +3084,31 @@ export async function readDatabaseState() {
   return withStateDatabaseRead((db) => readStateSnapshot(db).state);
 }
 
-export async function readDatabaseStateReadOnly() {
+async function withExistingStateDatabaseRead(read, snapshot = false) {
   assertIsolatedTestEnvironment();
   if (!(await fileExists(DATABASE_FILE))) {
     throw new Error("StudioOps state database is not initialized; read-only inspection cannot initialize it.");
   }
-  let walHasFrames = false;
+  const db = new DatabaseSync(DATABASE_FILE, { readOnly: true });
   try {
-    walHasFrames = (await stat(`${DATABASE_FILE}-wal`)).size > 0;
+    if (snapshot) db.exec("BEGIN");
+    const result = read(db);
+    if (snapshot) db.exec("COMMIT");
+    return result;
   } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-  const db = new DatabaseSync(
-    walHasFrames
-      ? `file:${DATABASE_FILE}?mode=ro`
-      : `file:${DATABASE_FILE}?mode=ro&immutable=1`,
-    {
-    readOnly: true,
-    uri: true,
-    },
-  );
-  try {
-    const state = readStateSnapshot(db).state;
-    if (!state) throw new Error("StudioOps state database is not initialized; read-only inspection cannot initialize it.");
-    return state;
+    if (snapshot) { try { db.exec("ROLLBACK"); } catch {} }
+    throw error;
   } finally {
     db.close();
   }
+}
+
+export async function readDatabaseStateReadOnly() {
+  return withExistingStateDatabaseRead(db => {
+    const state = readStateSnapshot(db).state;
+    if (!state) throw new Error("StudioOps state database is not initialized; read-only inspection cannot initialize it.");
+    return state;
+  });
 }
 
 export function maintenanceWriteBlocker(state, input = {}) {
@@ -3382,12 +3380,16 @@ function recordingTaskById(state, taskId) {
   return state.tasks.find((task) => task.id === taskId) || null;
 }
 
-export function dependencyGraphErrorsInState(state = { tasks: [] }, task = {}) {
+export function dependencyGraphErrorsInState(state = { tasks: [] }, task = {}, legacy = null) {
   const errors = [];
   const tasks = task.id
     ? [...(state.tasks || []).filter((item) => item.id !== task.id), task]
     : state.tasks || [];
   const byId = new Map(tasks.map((item) => [item.id, item]));
+  const parent = byId.get(task.parentTaskId);
+  if (parent && parent.projectId !== task.projectId && !legacy?.parent) {
+    errors.push(`Cross-project parent is not allowed: ${task.id} -> ${parent.id}`);
+  }
   const visiting = new Set();
   const visited = new Set();
   function visit(id, path = []) {
@@ -3404,7 +3406,8 @@ export function dependencyGraphErrorsInState(state = { tasks: [] }, task = {}) {
     visiting.add(id);
     for (const dependencyId of current.dependsOnTaskIds || []) {
       const dependency = byId.get(dependencyId);
-      if (dependency && current.projectId !== dependency.projectId) {
+      if (dependency && current.projectId !== dependency.projectId
+        && !(current.id === task.id && legacy?.dependencies?.has(dependency.id))) {
         errors.push(`Cross-project dependency is not allowed: ${current.id} -> ${dependency.id}`);
       }
       visit(dependencyId, [...path, id]);
@@ -3416,10 +3419,25 @@ export function dependencyGraphErrorsInState(state = { tasks: [] }, task = {}) {
   return [...new Set(errors)];
 }
 
-export function validateTaskRelationshipsInState(state, taskId, parentTaskId, dependsOnTaskIds) {
+export function taskRelationshipError(code, message, diagnostic = {}) {
+  return Object.assign(new Error(message), { code, status: 400, diagnostic: { code, ...diagnostic } });
+}
+
+export function validateTaskRelationshipsInState(state, taskId, parentTaskId, dependsOnTaskIds, projectId = "", previousTask = null) {
+  const sourceProjectId = projectId || (taskId ? recordingTaskById(state, taskId)?.projectId : "");
+  // Only the native mutation supplies its authoritative preimage. Metadata
+  // edits may retain old edges; execution/graph callers remain strict by default.
+  const previous = previousTask && previousTask.id === taskId && previousTask.projectId === sourceProjectId ? previousTask : null;
+  const legacy = { parent: Boolean(previous && previous.parentTaskId === parentTaskId),
+    dependencies: new Set(previous?.dependsOnTaskIds || []) };
   if (parentTaskId) {
     if (parentTaskId === taskId) throw new Error("A task cannot be its own parent.");
-    if (!recordingTaskById(state, parentTaskId)) throw new Error(`Unknown parent task: ${parentTaskId}`);
+    const parent = recordingTaskById(state, parentTaskId);
+    if (!parent) throw new Error(`Unknown parent task: ${parentTaskId}`);
+    if (sourceProjectId && parent.projectId !== sourceProjectId && !legacy.parent) {
+      throw taskRelationshipError("cross_project_parent", "A product parent must belong to the same project.",
+        { sourceTaskId: taskId, sourceProjectId, parentTaskId, targetProjectId: parent.projectId });
+    }
     const seen = new Set([taskId]);
     let currentParentId = parentTaskId;
     while (currentParentId) {
@@ -3432,16 +3450,16 @@ export function validateTaskRelationshipsInState(state, taskId, parentTaskId, de
     if (dependencyId === taskId) throw new Error("A task cannot depend on itself.");
     const dependency = recordingTaskById(state, dependencyId);
     if (!dependency) throw new Error(`Unknown dependency task: ${dependencyId}`);
-    const task = taskId ? recordingTaskById(state, taskId) : null;
-    if (task && task.projectId !== dependency.projectId) {
-      throw new Error(`Cross-project dependency is not allowed: ${taskId} -> ${dependencyId}`);
+    if (sourceProjectId && sourceProjectId !== dependency.projectId && !legacy.dependencies.has(dependencyId)) {
+      throw taskRelationshipError("cross_project_dependency", `Cross-project dependency is not allowed: ${taskId || "new task"} -> ${dependencyId}`,
+        { sourceTaskId: taskId, sourceProjectId, dependencyTaskId: dependencyId, targetProjectId: dependency.projectId });
     }
   }
   if (taskId) {
     const errors = dependencyGraphErrorsInState(state, {
       ...recordingTaskById(state, taskId),
       dependsOnTaskIds,
-    });
+    }, legacy);
     if (errors.length) throw new Error(errors[0]);
   }
 }
@@ -3519,7 +3537,7 @@ function recordingRelationships(db, task, check) {
     }
   }
   const state = { tasks: [...rows.values()].filter(Boolean) };
-  validateTaskRelationshipsInState(state, task.id, task.parentTaskId, task.dependsOnTaskIds || []);
+  validateTaskRelationshipsInState(state, task.id, task.parentTaskId, task.dependsOnTaskIds || [], task.projectId, task);
 }
 
 function currentPrUrlRecordingEligible(task) {
@@ -4791,6 +4809,35 @@ export async function databaseContentionHealth(input = {}) {
       createdAt: event.created_at,
     })),
   };
+}
+
+/** Read-only, row-bounded workflow diagnostics; never release or retry authority. */
+export async function databaseReadinessHealth(input = {}) {
+  const started = Date.now(), nowMs = input.nowMs ?? started;
+  try {
+    return await withExistingStateDatabaseRead(db => {
+      const meta = db.prepare(`SELECT version,
+        json_extract(payload, '$.operatorPause.active') paused,
+        json_extract(payload, '$.selfUpdateLease.expiresAt') maintenance_expiry
+        FROM state_meta WHERE singleton_id = 1`).get();
+      const queued = db.prepare(`SELECT coalesce(json_extract(payload, '$.createdAt'), updated_at) created_at
+        FROM runs WHERE status = 'queued' LIMIT 501`).all();
+      const leases = db.prepare("SELECT expires_at FROM coordination_leases WHERE status = 'active' LIMIT 129").all();
+      const ages = queued.map(row => Date.parse(row.created_at));
+      const queueComplete = queued.length <= 500;
+      const queueAge = ages.length ? Math.max(0, ...ages.map(value => nowMs - value)) : 0;
+      const expired = leases.filter(row => !Number.isFinite(Date.parse(row.expires_at)) || Date.parse(row.expires_at) <= nowMs).length;
+      const database = { ok: Boolean(meta) && Date.now() - started <= 250, latencyMs: Date.now() - started };
+      const queue = { ok: queueComplete && ages.every(Number.isFinite) && queueAge <= 300000,
+        observedCount: queued.length, complete: queueComplete, oldestAgeMs: Number.isFinite(queueAge) ? queueAge : null };
+      const leaseState = { ok: leases.length <= 128 && expired === 0, observedCount: leases.length, expiredCount: expired, complete: leases.length <= 128 };
+      const maintenance = { ok: !meta?.paused && !(Date.parse(meta?.maintenance_expiry) > nowMs),
+        reason: meta?.paused ? "operator_pause" : Date.parse(meta?.maintenance_expiry) > nowMs ? "maintenance_in_progress" : "" };
+      return { ok: database.ok && queue.ok && leaseState.ok && maintenance.ok, database, queue, leases: leaseState, maintenance };
+    }, true);
+  } catch (error) {
+    return { ok: false, database: { ok: false, reason: "database_unavailable", code: error.code || "unavailable" } };
+  }
 }
 
 export async function databaseStorageHealth() {

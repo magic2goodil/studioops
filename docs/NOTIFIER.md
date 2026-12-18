@@ -51,6 +51,8 @@ Owner handoff notifications are marked on the run with:
 - `notificationStatus`
 - `notificationChannel`
 
+For SHA-bound task handoffs, dispatch deduplicates by action, full candidate SHA, and candidate cycle. A historical handoff without an exact candidate identity still suppresses an ambiguous replay. External delivery of these legacy run notices is held (`handoff_delivery_held`) because it has no durable candidate-bound delivery claim and an uncertain send outcome cannot safely retry. The owner handoff remains visible in the app. Canonical QA/release outbox and worker-failure notifications keep their existing paths; this does not claim exactly-once delivery.
+
 Failed runner notifications are marked with:
 
 - `failureNotifiedAt`

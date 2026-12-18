@@ -6,6 +6,7 @@ import { claimRuns, successfulHandoffFailure } from "../src/runner.js";
 import { createSupervisorReport } from "../src/supervisor.js";
 import {
   completeArchitectureInState,
+  architectureGraphValidityInState,
   functionalDeliveryContract,
   generatePrompt,
   taskRequiresArchitecture,
@@ -157,6 +158,20 @@ test("architecture completion records the decision and unlocks governed child ta
   assert.equal(state.tasks[1].architectureStatus, "inherited");
   assert.equal(state.tasks[1].architectureParentTaskId, "task_1");
   assert.ok(state.events.some((event) => event.type === "architecture_completed"));
+});
+
+test("architecture graph diagnostics identify legacy foreign dependencies without rewriting history", () => {
+  const state = fixtureState();
+  state.tasks.push(governedChild());
+  completeArchitectureInState(state, "task_1", { body: "Use a modular local application with durable SQLite storage, bounded API reads, explicit validation at each write boundary, and recovery evidence that preserves every original failure.", taskIds: ["task_2"] });
+  assert.equal(architectureGraphValidityInState(state, "task_1").valid, true);
+  state.tasks.push({ id: "task_foreign", projectId: "project_2", status: "done" });
+  state.tasks[1].dependsOnTaskIds = ["task_foreign"];
+  const before = structuredClone(state);
+  const diagnostic = architectureGraphValidityInState(state, "task_1");
+  assert.equal(diagnostic.valid, false); assert.equal(diagnostic.code, "cross_project_dependency");
+  assert.equal(diagnostic.sourceTaskId, "task_2"); assert.equal(diagnostic.dependencyTaskId, "task_foreign");
+  assert.equal(diagnostic.targetProjectId, "project_2"); assert.deepEqual(state, before);
 });
 
 test("governed children cannot dispatch before validated parent completion", () => {

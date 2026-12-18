@@ -36,6 +36,7 @@ import {
 } from "./state-database.js";
 import { currentRemediationHandoff } from "./remediation-handoff.js";
 import { buildQaReviewList } from "./qa-review-list.js";
+import { livenessReport, readinessReport } from "./operational-readiness.js";
 import {
   buildProgressReport,
   decodeProgressCursor,
@@ -74,6 +75,8 @@ function sendJson(res, status, body) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
   });
   res.end(JSON.stringify(body));
 }
@@ -82,6 +85,8 @@ function sendText(res, status, body, contentType = "text/plain; charset=utf-8") 
   res.writeHead(status, {
     "Content-Type": contentType,
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
   });
   res.end(body);
 }
@@ -263,6 +268,15 @@ async function serveLocalImage(res, url) {
 }
 
 async function handleApi(req, res, url) {
+  if (req.method === "GET" && url.pathname === "/api/live") {
+    sendJson(res, 200, livenessReport());
+    return;
+  }
+  if (req.method === "GET" && url.pathname === "/api/ready") {
+    const readiness = await readinessReport();
+    sendJson(res, readiness.ok ? 200 : 503, readiness);
+    return;
+  }
   if (req.method === "GET" && url.pathname === "/api/health") {
     const storageHealth = await databaseStorageHealth();
     sendJson(res, 200, {
@@ -507,7 +521,8 @@ export function createStudioOpsServer(options = {}) {
       }
       await serveStatic(req, res, url);
     } catch (error) {
-      sendJson(res, Number(error.status || 500), { error: error.message, code: error.code || "STUDIOOPS_REQUEST_FAILED" });
+      sendJson(res, Number(error.status || 500), { error: error.message, code: error.code || "STUDIOOPS_REQUEST_FAILED",
+        ...(error.diagnostic ? { diagnostic: error.diagnostic } : {}) });
     }
   });
 }
